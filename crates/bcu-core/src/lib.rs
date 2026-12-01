@@ -1,0 +1,23 @@
+//! Core discovery, metadata, uninstaller orchestration, junk detection, startup management,
+//! and treemap layout engine for Bulk-Uninstaller-RS.
+
+pub mod cache;
+pub mod discovery;
+pub mod lists;
+pub mod metadata;
+pub mod model;
+pub mod treemap;
+pub mod win32;
+
+pub use cache::CertificateCache;
+pub use discovery::discover_installed_apps;
+pub use lists::{
+    export_batch_script, export_store_ps1, format_clipboard_template, sort_app_indices, AppField,
+    BasicFilterState, ComparisonMethod, Filter, FilterCondition, FilterPreset, RowCategoryColor,
+    SortColumn, UninstallList,
+};
+pub use model::{
+    format_kb, AppEntry, CertificateInfo, CertificateStatus, ConfidenceLevel, DiscoveryConfig,
+    DiscoverySource, IntegrityStatus, MachineType, UninstallerType,
+};
+pub use treemap::{compute_squarified_layout, TreemapInput, TreemapRect};

@@ -1,0 +1,443 @@
+//! 21-column sortable virtualized table with icons, row tinting, checkboxes,
+//! interactive squarified Treemap, and Color Legend.
+
+use crate::menus::build_row_context_menu;
+use crate::state::{BulkUninstallerApp, Message};
+use bcu_core::{
+    compute_squarified_layout, format_kb, AppEntry, RowCategoryColor, SortColumn, TreemapInput,
+};
+use std::rc::Rc;
+use std::time::Duration;
+use windows_reactor::*;
+
+pub fn build_table_and_treemap(
+    app: &BulkUninstallerApp,
+    context: &mut ViewContext<BulkUninstallerApp>,
+) -> View {
+    let sender = context.sender();
+
+    // Column definitions: optional checkbox + icon + all 21 BCU columns
+    let mut header_cols: Vec<GridLength> = Vec::with_capacity(23);
+    let mut header_cells: Vec<View> = Vec::with_capacity(23);
+    let mut col_idx = 0i32;
+
+    if app.use_checkboxes {
+        header_cols.push(GridLength::Pixel(34.0));
+        header_cells.push(
+            TextBlock::new()
+                .grid_column(col_idx)
+                .text("")
+                .into(),
+        );
+        col_idx += 1;
+    }
+
+    // Program icon column
+    header_cols.push(GridLength::Pixel(28.0));
+    header_cells.push(TextBlock::new().grid_column(col_idx).text("").into());
+    col_idx += 1;
+
+    let mut total_table_w = if app.use_checkboxes { 34.0 } else { 0.0 } + 28.0 + 24.0;
+    for &col in SortColumn::ALL {
+        let w = col.width();
+        total_table_w += w + 10.0;
+        header_cols.push(GridLength::Pixel(w));
+        let arrow = if app.sort_col == col {
+            if app.sort_asc {
+                " ▲"
+            } else {
+                " ▼"
+            }
+        } else {
+            ""
+        };
+        let label = format!("{}{arrow}", col.header());
+        header_cells.push(
+            Button::new()
+                .grid_column(col_idx)
+                .style(ButtonStyle::Subtle)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Left)
+                .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+                .content(
+                    TextBlock::new()
+                        .text(label)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                )
+                .on_click(context.message(Message::SortBy(col)))
+                .into(),
+        );
+        col_idx += 1;
+    }
+
+    let table_header = Border::new()
+        .width(total_table_w)
+        .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
+        .background(ThemeBrush::CardBackground)
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
+        .content(Grid::new().columns(header_cols.clone()).column_spacing(10.0).children(header_cells));
+
+    let apps_snapshot: Rc<Vec<AppEntry>> = Rc::new(
+        app.filtered_indices
+            .iter()
+            .map(|&idx| app.apps[idx].clone())
+            .collect(),
+    );
+    let selected_ids = Rc::new(app.selected_ids.clone());
+    let icon_cache = Rc::new(app.icon_cache.clone());
+    let use_checkboxes = app.use_checkboxes;
+    let advanced_mode = app.advanced_mode;
+    let colorblind = app.colorblind;
+    let highlight_special = app.highlight_special;
+    let test_invalid = app.test_invalid;
+    let test_certificates = app.test_certificates;
+
+    let virtual_rows = VirtualSource::new(
+        app.list_revision,
+        apps_snapshot.len(),
+        {
+            let snap = Rc::clone(&apps_snapshot);
+            move |idx| Key::from(snap[idx].id.as_str())
+        },
+        {
+            let snap = Rc::clone(&apps_snapshot);
+            let selected_ids = Rc::clone(&selected_ids);
+            let icon_cache = Rc::clone(&icon_cache);
+            let header_cols = header_cols.clone();
+            let sender = sender.clone();
+
+            move |idx| {
+                let item = &snap[idx];
+                let is_selected = selected_ids.contains(&item.id);
+                let bg: Brush = if is_selected {
+                    Color::argb(92, 30, 144, 255).into()
+                } else {
+                    let cat = RowCategoryColor::classify(
+                        item,
+                        highlight_special,
+                        test_invalid,
+                        test_certificates,
+                    );
+                    match cat.argb(colorblind, 72) {
+                        Some((a, r, g, b)) => Color::argb(a, r, g, b).into(),
+                        None => ThemeBrush::CardBackground.into(),
+                    }
+                };
+
+                let mut row_cells: Vec<View> = Vec::with_capacity(23);
+                let mut c_idx = 0i32;
+
+                if use_checkboxes {
+                    let id_cb = item.id.clone();
+                    let s_cb = sender.clone();
+                    row_cells.push(
+                        CheckBox::new()
+                            .grid_column(c_idx)
+                            .is_checked(is_selected)
+                            .min_width(24.0)
+                            .on_click(move || {
+                                let _ = s_cb.send(Message::SelectApp {
+                                    id: id_cb.clone(),
+                                    toggle: true,
+                                });
+                            })
+                            .into(),
+                    );
+                    c_idx += 1;
+                }
+
+                // Program icon (`EncodedImage` BMP or Fluent glyph fallback)
+                let icon_view: View = if let Some(encoded) = icon_cache.get(&item.id) {
+                    Image::new()
+                        .grid_column(c_idx)
+                        .width(18.0)
+                        .height(18.0)
+                        .stretch(Stretch::Uniform)
+                        .source_data(encoded.clone())
+                        .into()
+                } else {
+                    FontIcon::new()
+                        .grid_column(c_idx)
+                        .glyph("\u{E71D}")
+                        .font_size(14.0)
+                        .into()
+                };
+                row_cells.push(icon_view);
+                c_idx += 1;
+
+                for &col in SortColumn::ALL {
+                    let text = col.cell_text(item);
+                    let align = if col == SortColumn::Size {
+                        TextAlignment::Right
+                    } else {
+                        TextAlignment::Left
+                    };
+                    row_cells.push(
+                        TextBlock::new()
+                            .grid_column(c_idx)
+                            .text(text)
+                            .text_alignment(align)
+                            .vertical_alignment(VerticalAlignment::Center)
+                            .text_trimming(TextTrimming::CharacterEllipsis)
+                            .into(),
+                    );
+                    c_idx += 1;
+                }
+
+                let id_click = item.id.clone();
+                let id_dbl = item.id.clone();
+                let id_menu = item.id.clone();
+                let s_click = sender.clone();
+                let s_dbl = sender.clone();
+                let s_menu = sender.clone();
+
+                Border::new()
+                    .width(total_table_w)
+                    .padding(Thickness::new(10.0, 5.0, 10.0, 5.0))
+                    .background(bg)
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                    .on_pointer_pressed(move |ev: PointerEventInfo| {
+                        if ev.is_left_button_pressed {
+                            let _ = s_click.send(Message::SelectApp {
+                                id: id_click.clone(),
+                                toggle: ev.modifiers.contains(InputModifiers::CONTROL),
+                            });
+                        }
+                    })
+                    .on_double_tapped(move || {
+                        let _ = s_dbl.send(Message::OpenProperties(Some(id_dbl.clone())));
+                    })
+                    .content(
+                        Grid::new()
+                            .columns(header_cols.clone())
+                            .column_spacing(10.0)
+                            .children(row_cells),
+                    )
+                    .menu(build_row_context_menu(id_menu, advanced_mode, s_menu))
+            }
+        },
+    );
+
+    let list_card = Border::new()
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(6.0, 6.0, 6.0, 6.0))
+        .content(
+            ScrollViewer::new()
+                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .content(
+                    Grid::new()
+                        .rows([GridLength::Auto, GridLength::STAR])
+                        .children((
+                            table_header.grid_row(0),
+                            ScrollViewer::new()
+                                .grid_row(1)
+                                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                                .content(
+                                    ItemsRepeater::new()
+                                        .transitions([ThemeTransition::Entrance])
+                                        .virtual_source(virtual_rows),
+                                ),
+                        )),
+                ),
+        );
+
+    let mut rows_spec = vec![GridLength::STAR];
+    let mut panes: Vec<View> = vec![list_card.grid_row(0).into()];
+
+    if app.show_legend {
+        rows_spec.push(GridLength::Auto);
+        panes.push(build_color_legend(app, context).grid_row(1).into());
+    }
+
+    if app.show_treemap {
+        let row_idx = panes.len() as i32;
+        rows_spec.push(GridLength::Auto);
+        panes.push(
+            build_treemap_card(app, &apps_snapshot, context)
+                .grid_row(row_idx)
+                .into(),
+        );
+    }
+
+    Grid::new()
+        .rows(rows_spec)
+        .row_spacing(8.0)
+        .children(panes)
+        .into()
+}
+
+fn build_color_legend(
+    app: &BulkUninstallerApp,
+    context: &mut ViewContext<BulkUninstallerApp>,
+) -> Border {
+    let items = [
+        ("Verified cert", RowCategoryColor::VerifiedCert),
+        ("Unverified cert", RowCategoryColor::UnverifiedCert),
+        ("Invalid / Missing", RowCategoryColor::InvalidOrMissing),
+        ("Orphaned / Portable", RowCategoryColor::Orphaned),
+        ("Windows Feature", RowCategoryColor::WindowsFeature),
+        ("Store App", RowCategoryColor::StoreApp),
+    ];
+
+    let swatches: Vec<View> = items
+        .into_iter()
+        .map(|(label, cat)| {
+            let (a, r, g, b) = cat.argb(app.colorblind, 220).unwrap_or((220, 128, 128, 128));
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(5.0)
+                .children((
+                    Border::new()
+                        .width(12.0)
+                        .height(12.0)
+                        .corner_radius(CornerRadius::new(3.0, 3.0, 3.0, 3.0))
+                        .background(Color::argb(a, r, g, b))
+                        .border_brush(ThemeBrush::CardStroke)
+                        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0)),
+                    TextBlock::new().text(label).font_size(11.5),
+                ))
+                .into()
+        })
+        .collect();
+
+    Border::new()
+        .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+        .background(ThemeBrush::CardBackground)
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(6.0, 6.0, 6.0, 6.0))
+        .content(
+            Grid::new()
+                .columns([GridLength::STAR, GridLength::Auto])
+                .children((
+                    StackPanel::new()
+                        .grid_column(0)
+                        .orientation(Orientation::Horizontal)
+                        .spacing(14.0)
+                        .children(swatches),
+                    Button::new()
+                        .grid_column(1)
+                        .style(ButtonStyle::Subtle)
+                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
+                        .content(TextBlock::new().text("Hide legend").font_size(11.5))
+                        .on_click(context.message(Message::ToggleLegend(false))),
+                )),
+        )
+}
+
+fn build_treemap_card(
+    app: &BulkUninstallerApp,
+    apps_snapshot: &[AppEntry],
+    context: &mut ViewContext<BulkUninstallerApp>,
+) -> Border {
+    let sidebar_w = if app.show_sidebar { 310.0 } else { 0.0 };
+    let treemap_w = (app.window_size.width - sidebar_w - 110.0).max(360.0);
+    let treemap_h = 185.0;
+
+    let inputs: Vec<TreemapInput> = apps_snapshot
+        .iter()
+        .map(|item| TreemapInput {
+            id: item.id.clone(),
+            label: item.display_name.clone(),
+            size_kb: item.estimated_size_kb,
+            uninstaller_kind: item.uninstaller_kind,
+            certificate: item.certificate,
+            is_orphaned: item.is_orphaned,
+            is_valid: item.is_valid,
+        })
+        .collect();
+
+    let rects = compute_squarified_layout(treemap_w, treemap_h, &inputs, app.treemap_log_scale);
+    let sender = context.sender();
+
+    let blocks: Vec<View> = rects
+        .into_iter()
+        .map(|r| {
+            let is_sel = app.selected_ids.contains(&r.item.id);
+            let fill = apps_snapshot
+                .iter()
+                .find(|a| a.id == r.item.id)
+                .map(|a| app.treemap_fill(a, is_sel))
+                .unwrap_or(Color::argb(240, 118, 152, 198));
+            let tip = format!("{} — {}", r.item.label, format_kb(r.item.size_kb));
+            let id_click = r.item.id.clone();
+            let id_menu = r.item.id.clone();
+            let s_click = sender.clone();
+            let s_menu = sender.clone();
+
+            let inner: View = if r.width >= 58.0 && r.height >= 24.0 {
+                TextBlock::new()
+                    .text(&r.item.label)
+                    .font_size(11.0)
+                    .foreground(Color::argb(255, 20, 20, 24))
+                    .text_trimming(TextTrimming::CharacterEllipsis)
+                    .into()
+            } else {
+                Border::new().into()
+            };
+
+            Border::new()
+                .canvas_left(r.x + 1.0)
+                .canvas_top(r.y + 1.0)
+                .width((r.width - 2.0).max(1.0))
+                .height((r.height - 2.0).max(1.0))
+                .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
+                .background(fill)
+                .border_brush(Color::argb(180, 18, 18, 22))
+                .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+                .corner_radius(CornerRadius::new(3.0, 3.0, 3.0, 3.0))
+                .opacity_transition(Duration::from_millis(160))
+                .on_pointer_pressed(move |ev: PointerEventInfo| {
+                    if ev.is_left_button_pressed {
+                        let _ = s_click.send(Message::SelectApp {
+                            id: id_click.clone(),
+                            toggle: ev.modifiers.contains(InputModifiers::CONTROL),
+                        });
+                    }
+                })
+                .content(inner)
+                .tooltip(tip)
+                .menu(build_row_context_menu(id_menu, app.advanced_mode, s_menu))
+        })
+        .collect();
+
+    Border::new()
+        .padding(Thickness::new(8.0, 8.0, 8.0, 8.0))
+        .background(ThemeBrush::CardBackground)
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(8.0, 8.0, 8.0, 8.0))
+        .content(
+            Grid::new()
+                .rows([GridLength::Auto, GridLength::Pixel(treemap_h)])
+                .row_spacing(6.0)
+                .children((
+                    Grid::new()
+                        .grid_row(0)
+                        .columns([GridLength::STAR, GridLength::Auto])
+                        .children((
+                            TextBlock::new()
+                                .grid_column(0)
+                                .text("Disk Footprint Treemap")
+                                .font_size(12.5)
+                                .font_weight(FontWeight::SEMI_BOLD),
+                            CheckBox::new()
+                                .grid_column(1)
+                                .content("Log scale")
+                                .is_checked(app.treemap_log_scale)
+                                .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                    Message::ToggleLogTreemap(v.unwrap_or(true))
+                                })),
+                        )),
+                    Canvas::new()
+                        .grid_row(1)
+                        .children_transitions([ThemeTransition::Reposition])
+                        .children(blocks),
+                )),
+        )
+}

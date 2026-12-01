@@ -1,0 +1,331 @@
+//! Native WinUI 3 MenuBar, CommandBar toolbar, and row/treemap context Menu builders.
+
+use crate::state::{BulkUninstallerApp, Message};
+use windows_reactor::*;
+
+pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUninstallerApp>) -> View {
+    let has_sel = !app.selected_ids.is_empty();
+    let single_sel = app.selected_apps().len() == 1;
+    let has_modify = single_sel
+        && app
+            .selected_apps()
+            .first()
+            .is_some_and(|a| a.modify_path.is_some());
+    let has_store = app
+        .selected_apps()
+        .iter()
+        .any(|a| a.uninstaller_kind == bcu_core::UninstallerType::StoreApp);
+
+    let make_menu = |items: Vec<MenuItem>| {
+        let s = context.sender();
+        Menu::new(items, move |key: Key| {
+            if let Some(name) = key_to_str(&key) {
+                let _ = s.send(Message::RunMenuAction(name.to_string()));
+            }
+        })
+    };
+
+    let file_menu = make_menu(vec![
+        MenuItem::item("reload", "Reload uninstallers (F5)"),
+        MenuItem::separator("f_sep1"),
+        MenuItem::item("open_bcul", "Open Uninstall List (.bcul)..."),
+        MenuItem::item("save_bcul", "Save Uninstall List (.bcul)..."),
+        MenuItem::separator("f_sep2"),
+        if has_sel {
+            MenuItem::item("export_json", "Export selected apps (JSON)...")
+        } else {
+            MenuItem::disabled("export_json", "Export selected apps (JSON)...")
+        },
+        if has_sel {
+            MenuItem::item("export_bat", "Export to batch uninstall script (.bat)...")
+        } else {
+            MenuItem::disabled("export_bat", "Export to batch uninstall script (.bat)...")
+        },
+        if has_store {
+            MenuItem::item("export_ps1", "Create PowerShell remove script for Store Apps...")
+        } else {
+            MenuItem::disabled("export_ps1", "Create PowerShell remove script for Store Apps...")
+        },
+    ]);
+
+    let view_menu = make_menu(vec![
+        MenuItem::item(
+            "toggle_legend",
+            if app.show_legend { "✓ Show color legend" } else { "Show color legend" },
+        ),
+        MenuItem::item(
+            "toggle_toolbar",
+            if app.show_toolbar { "✓ Show toolbar" } else { "Show toolbar" },
+        ),
+        MenuItem::item(
+            "toggle_treemap",
+            if app.show_treemap { "✓ Show treemap" } else { "Show treemap" },
+        ),
+        MenuItem::item(
+            "toggle_sidebar",
+            if app.show_sidebar { "✓ Show settings & filter sidebar" } else { "Show settings & filter sidebar" },
+        ),
+        MenuItem::item(
+            "toggle_statusbar",
+            if app.show_statusbar { "✓ Show status bar" } else { "Show status bar" },
+        ),
+        MenuItem::separator("v_sep1"),
+        MenuItem::item(
+            "toggle_colorblind",
+            if app.colorblind { "✓ Colorblind palette" } else { "Colorblind palette" },
+        ),
+    ]);
+
+    let filters_menu = make_menu(vec![
+        MenuItem::submenu(
+            "presets",
+            "Presets",
+            [
+                MenuItem::item("preset_default", "Default filters"),
+                MenuItem::item("preset_basic", "Only basic applications"),
+                MenuItem::item("preset_sys", "Only system components"),
+                MenuItem::item("preset_all", "Everything"),
+                MenuItem::item("preset_startup", "Only started automatically"),
+                MenuItem::item("preset_browsers", "Only web browsers"),
+            ],
+        ),
+        MenuItem::separator("qf_sep1"),
+        MenuItem::item("cat_tweaks", "View Tweaks"),
+        MenuItem::item("cat_orphans", "View Unregistered / Portable"),
+        MenuItem::item("cat_updates", "View Updates"),
+        MenuItem::item("cat_invalid", "View Invalid"),
+        MenuItem::item("cat_winfeatures", "View Windows Features"),
+        MenuItem::item("cat_store", "View Windows Store Apps"),
+    ]);
+
+    let basic_ops_menu = make_menu(vec![
+        if has_sel {
+            MenuItem::item("uninstall", "Uninstall (Del)")
+        } else {
+            MenuItem::disabled("uninstall", "Uninstall (Del)")
+        },
+        if has_sel {
+            MenuItem::item("quiet", "Uninstall quietly (Shift+Del)")
+        } else {
+            MenuItem::disabled("quiet", "Uninstall quietly (Shift+Del)")
+        },
+        if has_modify {
+            MenuItem::item("modify", "Modify")
+        } else {
+            MenuItem::disabled("modify", "Modify")
+        },
+        MenuItem::separator("b_sep1"),
+        MenuItem::submenu(
+            "copy_sub",
+            "Copy to Clipboard",
+            [
+                MenuItem::item("copy_advanced", "Advanced template..."),
+                MenuItem::item("copy_full", "Full information"),
+                MenuItem::item("copy_name", "Program name"),
+                MenuItem::item("copy_guid", "Product code / GUID"),
+                MenuItem::item("copy_reg", "Full registry path"),
+                MenuItem::item("copy_uninstall", "Uninstall string"),
+            ],
+        ),
+        MenuItem::submenu(
+            "explorer_sub",
+            "Open in Explorer",
+            [
+                MenuItem::item("open_install_dir", "Install location"),
+                MenuItem::item("open_uninstaller_dir", "Uninstaller location"),
+                MenuItem::item("open_source_dir", "Source location"),
+            ],
+        ),
+        MenuItem::item("open_web", "Open Web Page"),
+        MenuItem::submenu(
+            "search_sub",
+            "Search online",
+            [
+                MenuItem::item("search_google", "Google"),
+                MenuItem::item("search_alternativeto", "AlternativeTo.net"),
+                MenuItem::item("search_github", "GitHub.com"),
+                MenuItem::item("search_fosshub", "FossHub.com"),
+            ],
+        ),
+        MenuItem::separator("b_sep2"),
+        if has_sel {
+            MenuItem::item("edit_note", "Edit custom note...")
+        } else {
+            MenuItem::disabled("edit_note", "Edit custom note...")
+        },
+        if has_sel {
+            MenuItem::item("properties", "Properties (Alt+Enter)")
+        } else {
+            MenuItem::disabled("properties", "Properties (Alt+Enter)")
+        },
+    ]);
+
+    let adv_ops_menu = make_menu(vec![
+        if has_sel {
+            MenuItem::item("manual", "Uninstall manually (Junk scan)")
+        } else {
+            MenuItem::disabled("manual", "Uninstall manually (Junk scan)")
+        },
+        if single_sel {
+            MenuItem::item("open_regedit", "Open key in Regedit")
+        } else {
+            MenuItem::disabled("open_regedit", "Open key in Regedit")
+        },
+        MenuItem::separator("a_sep1"),
+        if has_sel {
+            MenuItem::item("bcul_include", "Add selected to .bcul (Include)")
+        } else {
+            MenuItem::disabled("bcul_include", "Add selected to .bcul (Include)")
+        },
+        if has_sel {
+            MenuItem::item("bcul_exclude", "Add selected to .bcul (Exclude)")
+        } else {
+            MenuItem::disabled("bcul_exclude", "Add selected to .bcul (Exclude)")
+        },
+    ]);
+
+    let tools_menu = make_menu(vec![
+        MenuItem::item("tool_startup", "Open Startup Manager"),
+        MenuItem::item("tool_leftovers", "Clean up \"Program Files\" folders..."),
+        MenuItem::separator("t_sep1"),
+        MenuItem::item("tool_cleanmgr", "Start Disk Cleanup (cleanmgr)"),
+        MenuItem::item("tool_appwiz", "Open \"Programs and Features\""),
+        MenuItem::item("tool_rstrui", "Open \"System Recovery\""),
+        MenuItem::separator("t_sep2"),
+        MenuItem::item("tool_settings", "Settings"),
+    ]);
+
+    let help_menu = make_menu(vec![MenuItem::item("about", "About Bulk-Uninstaller-RS")]);
+
+    MenuBar::new()
+        .items((
+            MenuBarItem::new().title("File").menu(file_menu),
+            MenuBarItem::new().title("View").menu(view_menu),
+            MenuBarItem::new().title("Quick filters").menu(filters_menu),
+            MenuBarItem::new().title("Basic operations").menu(basic_ops_menu),
+            MenuBarItem::new().title("Advanced operations").menu(adv_ops_menu),
+            MenuBarItem::new().title("Tools").menu(tools_menu),
+            MenuBarItem::new().title("Help").menu(help_menu),
+        ))
+        .into()
+}
+
+pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUninstallerApp>) -> View {
+    let has_sel = !app.selected_ids.is_empty();
+    let single_sel = app.selected_apps().len() == 1;
+    let has_modify = single_sel
+        && app
+            .selected_apps()
+            .first()
+            .is_some_and(|a| a.modify_path.is_some());
+
+    CommandBar::new()
+        .primary_commands((
+            AppBarButton::new()
+                .label("Reload")
+                .icon(Icon::font("\u{E72C}"))
+                .on_click(context.message(Message::StartScan)),
+            AppBarSeparator::new(),
+            AppBarButton::new()
+                .label("Select all")
+                .icon(Icon::font("\u{E8B3}"))
+                .on_click(context.message(Message::SelectAll)),
+            AppBarButton::new()
+                .label("Deselect")
+                .icon(Icon::font("\u{E8E6}"))
+                .is_enabled(has_sel)
+                .on_click(context.message(Message::DeselectAll)),
+            AppBarButton::new()
+                .label("Invert")
+                .icon(Icon::font("\u{E8AB}"))
+                .on_click(context.message(Message::InvertSelection)),
+            AppBarSeparator::new(),
+            AppBarButton::new()
+                .label("Uninstall")
+                .icon(Icon::font("\u{E74D}"))
+                .is_enabled(has_sel)
+                .on_click(context.message(Message::RunMenuAction("uninstall".to_string()))),
+            AppBarButton::new()
+                .label("Quiet")
+                .icon(Icon::font("\u{E768}"))
+                .is_enabled(has_sel)
+                .on_click(context.message(Message::RunMenuAction("quiet".to_string()))),
+            AppBarButton::new()
+                .label("Modify")
+                .icon(Icon::font("\u{E70F}"))
+                .is_enabled(has_modify)
+                .on_click(context.message(Message::RunMenuAction("modify".to_string()))),
+            AppBarSeparator::new(),
+            AppBarButton::new()
+                .label("Properties")
+                .icon(Icon::font("\u{E946}"))
+                .is_enabled(has_sel)
+                .on_click(context.message(Message::OpenProperties(None))),
+            AppBarButton::new()
+                .label("Settings")
+                .icon(Icon::font("\u{E713}"))
+                .on_click(context.message(Message::Navigate(crate::state::NavSection::Settings))),
+        ))
+        .into()
+}
+
+pub fn build_row_context_menu(
+    app_id: String,
+    advanced_mode: bool,
+    sender: LocalSender<Message>,
+) -> Menu {
+    let mut items = vec![
+        MenuItem::item("uninstall", "Uninstall"),
+        MenuItem::item("quiet", "Uninstall quietly"),
+        MenuItem::item("manual", "Uninstall manually (Junk scan)"),
+        MenuItem::separator("sep1"),
+    ];
+    if advanced_mode {
+        items.push(MenuItem::item("bcul_include", "Include in .bcul list"));
+        items.push(MenuItem::item("bcul_exclude", "Exclude in .bcul list"));
+        items.push(MenuItem::separator("sep_bcul"));
+    }
+    items.extend([
+        MenuItem::submenu(
+            "copy",
+            "Copy to Clipboard",
+            [
+                MenuItem::item("copy_advanced", "Advanced template..."),
+                MenuItem::item("copy_full", "Full information"),
+                MenuItem::item("copy_name", "Program name"),
+                MenuItem::item("copy_guid", "Product code / GUID"),
+                MenuItem::item("copy_reg", "Full registry path"),
+                MenuItem::item("copy_uninstall", "Uninstall string"),
+            ],
+        ),
+        MenuItem::submenu(
+            "explorer",
+            "Open in Explorer",
+            [
+                MenuItem::item("open_install_dir", "Install location"),
+                MenuItem::item("open_uninstaller_dir", "Uninstaller location"),
+                MenuItem::item("open_source_dir", "Source location"),
+            ],
+        ),
+        MenuItem::item("open_regedit", "Open key in Regedit"),
+        MenuItem::item("open_web", "Open Web Page"),
+        MenuItem::separator("sep2"),
+        MenuItem::item("edit_note", "Edit note..."),
+        MenuItem::item("properties", "Properties"),
+    ]);
+
+    Menu::new(items, move |key: Key| {
+        if let Some(action) = key_to_str(&key) {
+            let _ = sender.send(Message::RunRowAction {
+                app_id: app_id.clone(),
+                action: action.to_string(),
+            });
+        }
+    })
+}
+
+pub fn key_to_str(key: &Key) -> Option<&str> {
+    // `windows_reactor::Key` variants: check Display/Debug or match
+    // Let's inspect `Key` via `as_str` if available; fallback to Debug string trimming.
+    key.as_str()
+}

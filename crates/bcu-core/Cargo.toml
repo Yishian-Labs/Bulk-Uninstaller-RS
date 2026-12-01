@@ -1,0 +1,21 @@
+[package]
+name = "bcu-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+memchr = { workspace = true }
+memmap2 = { workspace = true }
+rayon = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+trash = { workspace = true }
+windows = { workspace = true }
+windows-sys = { workspace = true }

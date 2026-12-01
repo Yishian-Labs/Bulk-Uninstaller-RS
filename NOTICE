@@ -1,0 +1,17 @@
+Bulk-Uninstaller-RS
+Copyright 2026 Hector Zarate (Yishian Labs)
+
+This project is a native Rust + WinUI 3 reimplementation inspired by and
+ported from the open-source Bulk Crap Uninstaller (BCUninstaller / BCU)
+project:
+
+  Bulk Crap Uninstaller (BCUninstaller)
+  Copyright 2017 Marcin Szeniak (Klocman) and contributors
+  https://github.com/BCUninstaller/Bulk-Crap-Uninstaller
+  Licensed under the Apache License, Version 2.0
+
+Discovery rules, confidence scoring weights, installer detection heuristics,
+and `.bcul` list compatibility are derived from the architecture and behavior
+of BCUninstaller so existing workflows remain compatible and transparent.
+The upstream BCUninstaller maintainers are warmly welcome to use, reference,
+or adopt any part of this Rust implementation under Apache-2.0.
