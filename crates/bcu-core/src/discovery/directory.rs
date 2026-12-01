@@ -27,8 +27,8 @@ const PORTABLE_ROOT_NAMES: &[&str] = &[
     "liberkey",
 ];
 
-fn collect_known_skip_dirs(existing: &[AppEntry]) -> HashSet<String> {
-    let mut skip = HashSet::with_capacity(existing.len() * 2);
+fn collect_known_skip_dirs(existing: &[AppEntry], roots: &[PathBuf]) -> Vec<String> {
+    let mut skip = HashSet::with_capacity(existing.len() * 3);
     for e in existing {
         if let Some(p) = e.install_location.as_deref() {
             skip.insert(normalize_dir_key(p));
@@ -36,8 +36,18 @@ fn collect_known_skip_dirs(existing: &[AppEntry]) -> HashSet<String> {
         if let Some(p) = e.uninstaller_location.as_deref() {
             skip.insert(normalize_dir_key(p));
         }
+        if let Some(di) = e.display_icon.as_deref() {
+            if let Some((icon_exe, _)) = crate::metadata::extract_command_executable(di) {
+                if let Some(parent) = icon_exe.parent() {
+                    skip.insert(normalize_dir_key(parent));
+                }
+            }
+        }
     }
-    skip
+    let root_keys: Vec<String> = roots.iter().map(|r| normalize_dir_key(r)).collect();
+    skip.into_iter()
+        .filter(|s| !s.is_empty() && !root_keys.iter().any(|rk| rk.contains(s)))
+        .collect()
 }
 
 fn normalize_dir_key(p: &Path) -> String {
@@ -103,14 +113,14 @@ fn gather_scan_roots(existing: &[AppEntry], cfg: &DiscoveryConfig) -> Vec<PathBu
 fn scan_dir_level(
     dir: &Path,
     level: usize,
-    skip_dirs: &HashSet<String>,
+    skip_dirs: &[String],
     out: &mut Vec<AppEntry>,
 ) {
     if level > 2 || is_system_directory(dir) {
         return;
     }
     let dir_key = normalize_dir_key(dir);
-    if skip_dirs.contains(&dir_key) {
+    if skip_dirs.iter().any(|s| dir_key == *s || dir_key.starts_with(&format!("{s}\\"))) {
         return;
     }
 
@@ -230,8 +240,8 @@ pub fn discover_portable_apps(existing: &[AppEntry], cfg: &DiscoveryConfig) -> V
     if !cfg.scan_drives {
         return Vec::new();
     }
-    let skip_dirs = collect_known_skip_dirs(existing);
     let roots = gather_scan_roots(existing, cfg);
+    let skip_dirs = collect_known_skip_dirs(existing, &roots);
 
     roots
         .into_par_iter()

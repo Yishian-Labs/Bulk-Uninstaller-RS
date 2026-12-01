@@ -25,6 +25,13 @@ fn norm_path(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
+fn norm_alnum_name(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
 fn merge_entry_into(base: &mut AppEntry, other: AppEntry) {
     if base.display_name.trim().is_empty() && !other.display_name.trim().is_empty() {
         base.display_name = other.display_name;
@@ -89,7 +96,7 @@ fn merge_results(base: &mut Vec<AppEntry>, incoming: Vec<AppEntry>) {
         if let Some(loc) = item.install_location.as_deref() {
             by_loc.entry(norm_path(loc)).or_insert(idx);
         }
-        let name_key = item.display_name_trimmed().to_ascii_lowercase();
+        let name_key = norm_alnum_name(&item.display_name_trimmed());
         if name_key.len() >= 3 {
             by_name.entry(name_key).or_insert(idx);
         }
@@ -106,8 +113,14 @@ fn merge_results(base: &mut Vec<AppEntry>, incoming: Vec<AppEntry>) {
                     .and_then(|p| by_loc.get(&norm_path(p)).copied())
             })
             .or_else(|| {
-                let k = item.display_name_trimmed().to_ascii_lowercase();
+                let k = norm_alnum_name(&item.display_name_trimmed());
                 (k.len() >= 4).then(|| by_name.get(&k).copied()).flatten()
+            })
+            .or_else(|| {
+                let k_full = norm_alnum_name(&item.display_name);
+                (k_full.len() >= 4)
+                    .then(|| by_name.get(&k_full).copied())
+                    .flatten()
             });
 
         if let Some(idx) = match_idx {
@@ -120,7 +133,7 @@ fn merge_results(base: &mut Vec<AppEntry>, incoming: Vec<AppEntry>) {
             if let Some(loc) = item.install_location.as_deref() {
                 by_loc.entry(norm_path(loc)).or_insert(new_idx);
             }
-            let name_key = item.display_name_trimmed().to_ascii_lowercase();
+            let name_key = norm_alnum_name(&item.display_name_trimmed());
             if name_key.len() >= 3 {
                 by_name.entry(name_key).or_insert(new_idx);
             }

@@ -199,7 +199,7 @@ impl Default for DiscoveryConfig {
             scan_oculus: true,
             scan_win_features: false,
             scan_win_updates: false,
-            scan_winget: true,
+            scan_winget: false,
             folders_auto_detect: true,
             folders_scan_removable: false,
             custom_program_dirs: Vec::new(),

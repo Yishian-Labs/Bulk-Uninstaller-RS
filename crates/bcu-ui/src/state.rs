@@ -198,6 +198,7 @@ impl BulkUninstallerApp {
             test_certificates: self.test_certificates,
             scan_win_features: self.basic_filter.show_win_features,
             scan_win_updates: self.basic_filter.show_updates,
+            scan_winget: self.basic_filter.show_winget,
             ..DiscoveryConfig::default()
         }
     }
@@ -434,6 +435,9 @@ impl BulkUninstallerApp {
             Message::ToggleShowWinGet(v) => {
                 self.basic_filter.show_winget = v;
                 self.recompute_filtered();
+                if v {
+                    self.trigger_scan(context);
+                }
             }
             Message::ApplyPreset(preset) => {
                 self.advanced_mode = false;

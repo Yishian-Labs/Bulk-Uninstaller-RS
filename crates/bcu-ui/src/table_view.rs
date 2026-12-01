@@ -196,7 +196,8 @@ pub fn build_table_and_treemap(
 
                 Border::new()
                     .width(total_table_w)
-                    .padding(Thickness::new(10.0, 5.0, 10.0, 5.0))
+                    .height(32.0)
+                    .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
                     .background(bg)
                     .border_brush(ThemeBrush::CardStroke)
                     .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
@@ -229,6 +230,7 @@ pub fn build_table_and_treemap(
         .content(
             ScrollViewer::new()
                 .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                 .content(
                     Grid::new()
                         .rows([GridLength::Auto, GridLength::STAR])
@@ -236,12 +238,9 @@ pub fn build_table_and_treemap(
                             table_header.grid_row(0),
                             ScrollViewer::new()
                                 .grid_row(1)
+                                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
                                 .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                                .content(
-                                    ItemsRepeater::new()
-                                        .transitions([ThemeTransition::Entrance])
-                                        .virtual_source(virtual_rows),
-                                ),
+                                .content(ItemsRepeater::new().virtual_source(virtual_rows)),
                         )),
                 ),
         );
@@ -290,23 +289,28 @@ fn build_color_legend(
             let (a, r, g, b) = cat.argb(app.colorblind, 220).unwrap_or((220, 128, 128, 128));
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
-                .spacing(5.0)
+                .vertical_alignment(VerticalAlignment::Center)
+                .spacing(6.0)
                 .children((
                     Border::new()
                         .width(12.0)
                         .height(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
                         .corner_radius(CornerRadius::new(3.0, 3.0, 3.0, 3.0))
                         .background(Color::argb(a, r, g, b))
                         .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0)),
-                    TextBlock::new().text(label).font_size(11.5),
+                    TextBlock::new()
+                        .text(label)
+                        .font_size(12.0)
+                        .vertical_alignment(VerticalAlignment::Center),
                 ))
                 .into()
         })
         .collect();
 
     Border::new()
-        .padding(Thickness::new(10.0, 6.0, 10.0, 6.0))
+        .padding(Thickness::new(12.0, 7.0, 12.0, 7.0))
         .background(ThemeBrush::CardBackground)
         .border_brush(ThemeBrush::CardStroke)
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
@@ -318,13 +322,15 @@ fn build_color_legend(
                     StackPanel::new()
                         .grid_column(0)
                         .orientation(Orientation::Horizontal)
-                        .spacing(14.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .spacing(16.0)
                         .children(swatches),
                     Button::new()
                         .grid_column(1)
                         .style(ButtonStyle::Subtle)
-                        .padding(Thickness::new(6.0, 2.0, 6.0, 2.0))
-                        .content(TextBlock::new().text("Hide legend").font_size(11.5))
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
+                        .content(TextBlock::new().text("Hide legend").font_size(12.0))
                         .on_click(context.message(Message::ToggleLegend(false))),
                 )),
         )

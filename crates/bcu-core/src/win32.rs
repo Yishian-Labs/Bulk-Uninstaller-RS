@@ -19,8 +19,9 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::Security::Cryptography::{
     CertCloseStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
-    CryptQueryObject, CERT_CONTEXT, CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, HCERTSTORE,
+    CryptQueryObject, CERT_CONTEXT, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE,
+    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
+    CERT_QUERY_OBJECT_FILE, HCERTSTORE,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WinVerifyTrust, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
@@ -423,14 +424,24 @@ pub fn get_file_version_info(path: &Path) -> Option<ExeVersionInfo> {
     })
 }
 
-/// Verifies Authenticode signature via `WinVerifyTrust` and extracts Subject/Issuer via `CryptQueryObject`.
+/// Verifies Authenticode signature via `WinVerifyTrust` (and `MsiGetFileSignatureInformationW` for `.msi` packages)
+/// and extracts Subject/Issuer.
 pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
     if !path.is_file() {
         return None;
     }
     let path_w = to_wide(&path.to_string_lossy());
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("msi"))
+    {
+        if let Some(msi_cert) = verify_msi_authenticode(&path_w) {
+            return Some(msi_cert);
+        }
+    }
 
-    // First check if a signature is embedded via CryptQueryObject.
+    // Check if a signature is embedded via CryptQueryObject.
     let mut store: HCERTSTORE = std::ptr::null_mut();
     let mut msg: *mut core::ffi::c_void = std::ptr::null_mut();
     let mut encoding = 0u32;
@@ -458,9 +469,7 @@ pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
     let mut subject = String::new();
     let mut issuer = String::new();
     if !store.is_null() {
-        use windows_sys::Win32::Security::Cryptography::{
-            CertEnumCertificatesInStore, CERT_NAME_ISSUER_FLAG,
-        };
+        use windows_sys::Win32::Security::Cryptography::CertEnumCertificatesInStore;
         let cert_ptr = unsafe { CertEnumCertificatesInStore(store, std::ptr::null()) };
         if !cert_ptr.is_null() {
             subject = read_cert_name(cert_ptr, 0);
@@ -479,7 +488,44 @@ pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
         }
     }
 
-    // Now run WinVerifyTrust with WINTRUST_ACTION_GENERIC_VERIFY_V2.
+    let verified = run_win_verify_trust(&path_w);
+    Some(CertificateInfo {
+        subject,
+        issuer,
+        verified,
+    })
+}
+
+fn verify_msi_authenticode(path_w: &[u16]) -> Option<CertificateInfo> {
+    use windows_sys::Win32::System::ApplicationInstallationAndServicing::MsiGetFileSignatureInformationW;
+    let mut cert_ctx: *mut CERT_CONTEXT = std::ptr::null_mut();
+    let mut pcb = 0u32;
+    let hr = unsafe {
+        MsiGetFileSignatureInformationW(
+            path_w.as_ptr(),
+            0,
+            &mut cert_ctx,
+            std::ptr::null_mut(),
+            &mut pcb,
+        )
+    };
+    if cert_ctx.is_null() {
+        return None;
+    }
+    let subject = read_cert_name(cert_ctx, 0);
+    let issuer = read_cert_name(cert_ctx, CERT_NAME_ISSUER_FLAG);
+    unsafe {
+        CertFreeCertificateContext(cert_ctx);
+    }
+    let verified = hr == 0 && run_win_verify_trust(path_w);
+    Some(CertificateInfo {
+        subject,
+        issuer,
+        verified,
+    })
+}
+
+fn run_win_verify_trust(path_w: &[u16]) -> bool {
     let mut action_guid = GUID {
         data1: 0x00AA_C56B,
         data2: 0xCD44,
@@ -525,12 +571,7 @@ pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
             (&raw mut wvt).cast(),
         );
     }
-
-    Some(CertificateInfo {
-        subject,
-        issuer,
-        verified: status == 0,
-    })
+    status == 0
 }
 
 fn read_cert_name(cert: *const CERT_CONTEXT, flags: u32) -> String {

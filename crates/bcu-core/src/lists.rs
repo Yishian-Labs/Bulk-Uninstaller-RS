@@ -742,7 +742,7 @@ impl Default for BasicFilterState {
             show_updates: false,
             show_win_features: false,
             show_store_apps: true,
-            show_winget: true,
+            show_winget: false,
         }
     }
 }

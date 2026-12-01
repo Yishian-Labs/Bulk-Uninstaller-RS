@@ -33,6 +33,19 @@ struct WingetPackage {
     version: Option<String>,
 }
 
+fn format_winget_display_name(pkg_id: &str) -> (String, String) {
+    let parts: Vec<&str> = pkg_id.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 {
+        return (String::new(), pkg_id.to_string());
+    }
+    let publisher = parts[0].to_string();
+    let rest = &parts[1..];
+    // Keep non-numeric product segments together with trailing version segments
+    // e.g. `Python.Python.3.13` -> `Python 3.13`, `Microsoft.DotNet.DesktopRuntime.10` -> `DotNet DesktopRuntime 10`
+    let display = rest.join(" ");
+    (publisher, display)
+}
+
 pub fn discover_winget_apps() -> Vec<AppEntry> {
     let temp_json = std::env::temp_dir().join(format!(
         "bcu_rs_winget_{}.json",
@@ -75,16 +88,7 @@ pub fn discover_winget_apps() -> Vec<AppEntry> {
             if pkg_id.is_empty() {
                 continue;
             }
-            let display = pkg_id
-                .split('.')
-                .last()
-                .unwrap_or(&pkg_id)
-                .to_string();
-            let publisher = pkg_id
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .to_string();
+            let (publisher, display) = format_winget_display_name(&pkg_id);
             let loud_cmd = format!(
                 "winget.exe uninstall --id \"{pkg_id}\" --exact --accept-source-agreements"
             );
