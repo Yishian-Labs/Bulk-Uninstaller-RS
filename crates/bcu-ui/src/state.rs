@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_reactor::{
     Color, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
     ScrollViewMetrics, WindowSize,
@@ -35,6 +35,7 @@ use windows_reactor::{
 pub enum NavSection {
     Applications,
     Startup,
+    Services,
     Leftovers,
     Settings,
 }
@@ -44,6 +45,7 @@ impl NavSection {
         match self {
             Self::Applications => "apps",
             Self::Startup => "startup",
+            Self::Services => "services",
             Self::Leftovers => "leftovers",
             Self::Settings => "settings",
         }
@@ -52,6 +54,7 @@ impl NavSection {
     pub fn from_tag(tag: &str) -> Self {
         match tag {
             "startup" => Self::Startup,
+            "services" => Self::Services,
             "leftovers" => Self::Leftovers,
             "settings" => Self::Settings,
             _ => Self::Applications,
@@ -78,14 +81,13 @@ pub enum StartupKindFilter {
     All,
     RunAndFolders,
     ScheduledTasks,
-    Services,
     BrowserHelpers,
 }
 
 impl StartupKindFilter {
     pub fn matches(self, kind: StartupKind) -> bool {
         match self {
-            Self::All => true,
+            Self::All => kind != StartupKind::WindowsService,
             Self::RunAndFolders => matches!(
                 kind,
                 StartupKind::RunRegistry
@@ -93,8 +95,32 @@ impl StartupKindFilter {
                     | StartupKind::StartupFolder
             ),
             Self::ScheduledTasks => kind == StartupKind::ScheduledTask,
-            Self::Services => kind == StartupKind::WindowsService,
             Self::BrowserHelpers => kind == StartupKind::BrowserHelper,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServiceStatusFilter {
+    #[default]
+    All,
+    Running,
+    Stopped,
+    Disabled,
+    Linked,
+}
+
+impl ServiceStatusFilter {
+    pub fn matches(self, entry: &StartupEntryItem) -> bool {
+        if entry.kind != StartupKind::WindowsService {
+            return false;
+        }
+        match self {
+            Self::All => true,
+            Self::Running => entry.service_running,
+            Self::Stopped => !entry.service_running && !entry.disabled,
+            Self::Disabled => entry.disabled,
+            Self::Linked => entry.parent_app_id.is_some(),
         }
     }
 }
@@ -215,15 +241,22 @@ pub enum Message {
     RetryFailedAsLoud,
     CloseProgressDialog,
 
-    // Phase 4: Startup Manager
+    // Phase 4: Startup Manager & Windows Services
     RefreshStartups,
     StartupScanCompleted(Vec<StartupEntryItem>, Vec<(String, bool)>),
     StartupSearchChanged(String),
     StartupKindFilterChanged(StartupKindFilter),
+    ServiceSearchChanged(String),
+    ServiceStatusFilterChanged(ServiceStatusFilter),
     ToggleStartupEnabled(String),
     ToggleServiceRunning { service_name: String, start: bool },
     OpenStartupLoc(String),
     DeleteStartupEntry(String),
+
+    // Animated panel & Ctrl+Wheel horizontal table scrolling
+    ToggleSidebarAnimated,
+    SidebarAnimTick,
+    HorizontalWheelScroll(f64),
 
     // Phase 4: Junk & Leftover Cleaner
     ScanOrphanLeftovers,
@@ -291,12 +324,14 @@ pub struct BulkUninstallerApp {
     pub sleep_when_finished: bool,
     pub last_uninstalled_apps: Vec<AppEntry>,
 
-    // Phase 4: Startup Manager & Junk Cleaner
+    // Phase 4: Startup Manager & Services
     pub startups: Vec<StartupEntryItem>,
     pub startups_loaded: bool,
     pub startups_scanning: bool,
     pub startup_search: String,
     pub startup_kind_filter: StartupKindFilter,
+    pub service_search: String,
+    pub service_status_filter: ServiceStatusFilter,
     pub startup_selected_id: Option<String>,
 
     pub junk_nodes: Vec<JunkNode>,
@@ -308,9 +343,16 @@ pub struct BulkUninstallerApp {
 
     pub status_note: String,
     pub window_size: WindowSize,
+    pub sidebar_anim_progress: f64,
+    pub sidebar_anim_timer: Option<ComponentTimer>,
     pub table_scroll_ref: ElementRef<ScrollView>,
     pub table_scroll_metrics: Rc<Cell<ScrollViewMetrics>>,
     pub _table_scroll_obs: ElementObservation,
+    pub table_hscroll_ref: ElementRef<ScrollView>,
+    pub table_hscroll_metrics: Rc<Cell<ScrollViewMetrics>>,
+    pub _table_hscroll_obs: ElementObservation,
+    pub pending_hscroll_x: Option<f64>,
+    pub last_hwheel_time: Option<Instant>,
 }
 
 impl BulkUninstallerApp {
@@ -320,6 +362,12 @@ impl BulkUninstallerApp {
         let metrics_cell = Rc::clone(&table_scroll_metrics);
         let _table_scroll_obs = table_scroll_ref.observe_view(move |m| {
             metrics_cell.set(m);
+        });
+        let table_hscroll_ref = ElementRef::<ScrollView>::new();
+        let table_hscroll_metrics = Rc::new(Cell::new(ScrollViewMetrics::default()));
+        let hmetrics_cell = Rc::clone(&table_hscroll_metrics);
+        let _table_hscroll_obs = table_hscroll_ref.observe_view(move |m| {
+            hmetrics_cell.set(m);
         });
         Self {
             section: NavSection::Applications,
@@ -366,6 +414,8 @@ impl BulkUninstallerApp {
             startups_scanning: false,
             startup_search: String::new(),
             startup_kind_filter: StartupKindFilter::All,
+            service_search: String::new(),
+            service_status_filter: ServiceStatusFilter::All,
             startup_selected_id: None,
             junk_nodes: Vec::new(),
             junk_scanning: false,
@@ -378,10 +428,33 @@ impl BulkUninstallerApp {
                 width: 1440.0,
                 height: 860.0,
             },
+            sidebar_anim_progress: 1.0,
+            sidebar_anim_timer: None,
             table_scroll_ref,
             table_scroll_metrics,
             _table_scroll_obs,
+            table_hscroll_ref,
+            table_hscroll_metrics,
+            _table_hscroll_obs,
+            pending_hscroll_x: None,
+            last_hwheel_time: None,
         }
+    }
+
+    /// Cubic ease-in-out progress in `0.0..=1.0` for the animated properties/filter drawer.
+    pub fn sidebar_anim_eased(&self) -> f64 {
+        let p = self.sidebar_anim_progress.clamp(0.0, 1.0);
+        if p < 0.5 {
+            4.0 * p * p * p
+        } else {
+            1.0 - (-2.0 * p + 2.0).powi(3) / 2.0
+        }
+    }
+
+    pub fn toggle_sidebar_animated(&mut self, context: &windows_reactor::ComponentContext<Self>) {
+        self.show_sidebar = !self.show_sidebar;
+        self.sidebar_anim_timer =
+            Some(context.set_timeout(Duration::from_millis(16), Message::SidebarAnimTick));
     }
 
     pub fn apply_app_selection(&mut self, id: &str, toggle: bool) {
@@ -518,7 +591,10 @@ impl BulkUninstallerApp {
         match msg {
             Message::Navigate(sec) => {
                 self.section = sec;
-                if sec == NavSection::Startup && !self.startups_loaded && !self.startups_scanning {
+                if matches!(sec, NavSection::Startup | NavSection::Services)
+                    && !self.startups_loaded
+                    && !self.startups_scanning
+                {
                     self.trigger_startup_scan(context);
                 }
             }
@@ -687,7 +763,9 @@ impl BulkUninstallerApp {
             Message::EnterAdvancedFiltering => {
                 self.advanced_list = self.basic_filter.into_uninstall_list();
                 self.advanced_mode = true;
-                self.show_sidebar = true;
+                if !self.show_sidebar {
+                    self.toggle_sidebar_animated(context);
+                }
                 self.recompute_filtered();
             }
             Message::ExitAdvancedFiltering => {
@@ -703,7 +781,9 @@ impl BulkUninstallerApp {
                         if let Some(list) = UninstallList::from_bcul_xml(&xml) {
                             self.advanced_list = list;
                             self.advanced_mode = true;
-                            self.show_sidebar = true;
+                            if !self.show_sidebar {
+                                self.toggle_sidebar_animated(context);
+                            }
                             self.recompute_filtered();
                             self.status_note = format!("Loaded {}", path.display());
                         }
@@ -1181,6 +1261,52 @@ impl BulkUninstallerApp {
             }
             Message::StartupSearchChanged(s) => self.startup_search = s,
             Message::StartupKindFilterChanged(f) => self.startup_kind_filter = f,
+            Message::ServiceSearchChanged(s) => self.service_search = s,
+            Message::ServiceStatusFilterChanged(f) => self.service_status_filter = f,
+            Message::ToggleSidebarAnimated => self.toggle_sidebar_animated(context),
+            Message::SidebarAnimTick => {
+                let target = if self.show_sidebar { 1.0 } else { 0.0 };
+                let step = 0.085;
+                if (self.sidebar_anim_progress - target).abs() <= step {
+                    self.sidebar_anim_progress = target;
+                    self.sidebar_anim_timer = None;
+                } else {
+                    if self.sidebar_anim_progress < target {
+                        self.sidebar_anim_progress = (self.sidebar_anim_progress + step).min(1.0);
+                    } else {
+                        self.sidebar_anim_progress = (self.sidebar_anim_progress - step).max(0.0);
+                    }
+                    self.sidebar_anim_timer = Some(
+                        context.set_timeout(Duration::from_millis(16), Message::SidebarAnimTick),
+                    );
+                }
+            }
+            Message::HorizontalWheelScroll(delta) => {
+                if self.section == NavSection::Applications && self.dialog == ActiveDialog::None {
+                    let m = self.table_hscroll_metrics.get();
+                    let max_x = (m.extent_width - m.viewport_width).max(0.0);
+                    if max_x > 1.0 {
+                        let base_x = if self
+                            .last_hwheel_time
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+                        {
+                            self.pending_hscroll_x.unwrap_or(m.horizontal_offset)
+                        } else {
+                            m.horizontal_offset
+                        };
+                        let step = (-delta / 120.0) * 180.0;
+                        let target_x = (base_x + step).clamp(0.0, max_x);
+                        self.pending_hscroll_x = Some(target_x);
+                        self.last_hwheel_time = Some(Instant::now());
+                        let _ = self.table_hscroll_ref.request_scroll_to(
+                            target_x,
+                            m.vertical_offset,
+                            true,
+                            |_| {},
+                        );
+                    }
+                }
+            }
             Message::ToggleStartupEnabled(id) => {
                 self.startup_selected_id = Some(id.clone());
                 if let Some(entry) = self.startups.iter_mut().find(|e| e.id == id) {
@@ -1540,7 +1666,7 @@ impl BulkUninstallerApp {
             "toggle_legend" => self.show_legend = !self.show_legend,
             "toggle_toolbar" => self.show_toolbar = !self.show_toolbar,
             "toggle_treemap" => self.show_treemap = !self.show_treemap,
-            "toggle_sidebar" => self.show_sidebar = !self.show_sidebar,
+            "toggle_sidebar" => self.toggle_sidebar_animated(context),
             "toggle_statusbar" => self.show_statusbar = !self.show_statusbar,
             "toggle_colorblind" => {
                 self.colorblind = !self.colorblind;
@@ -1640,6 +1766,12 @@ impl BulkUninstallerApp {
             }
             "tool_startup" => {
                 self.section = NavSection::Startup;
+                if !self.startups_loaded && !self.startups_scanning {
+                    self.trigger_startup_scan(context);
+                }
+            }
+            "tool_services" => {
+                self.section = NavSection::Services;
                 if !self.startups_loaded && !self.startups_scanning {
                     self.trigger_startup_scan(context);
                 }

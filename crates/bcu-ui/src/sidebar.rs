@@ -22,7 +22,13 @@ pub fn build_right_sidebar(
         .border_brush(ThemeBrush::CardStroke)
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
         .corner_radius(CornerRadius::new(8.0, 8.0, 8.0, 8.0))
-        .content(ScrollViewer::new().content(body))
+        .content(
+            ScrollViewer::new().content(
+                StackPanel::new()
+                    .children_transitions([ThemeTransition::Content, ThemeTransition::Reposition])
+                    .children((body,)),
+            ),
+        )
         .into()
 }
 

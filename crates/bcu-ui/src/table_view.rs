@@ -3,6 +3,7 @@
 
 use crate::menus::build_row_context_menu;
 use crate::state::{BulkUninstallerApp, Message};
+use crate::wheel_hook::set_table_pointer_over;
 use bcu_core::{
     compute_squarified_layout, format_kb, AppEntry, RowCategoryColor, SortColumn, TreemapInput,
 };
@@ -227,10 +228,15 @@ pub fn build_table_and_treemap(
         .border_brush(ThemeBrush::CardStroke)
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
         .corner_radius(CornerRadius::new(6.0, 6.0, 6.0, 6.0))
+        .on_pointer_entered(|_| set_table_pointer_over(true))
+        .on_pointer_moved(|_| set_table_pointer_over(true))
+        .on_pointer_exited(|_| set_table_pointer_over(false))
         .content(
-            ScrollViewer::new()
-                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+            ScrollView::new()
+                .element_ref(&app.table_hscroll_ref)
+                .content_orientation(ScrollingContentOrientation::Horizontal)
+                .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+                .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
                 .content(
                     Grid::new()
                         .rows([GridLength::Auto, GridLength::STAR])
@@ -347,7 +353,7 @@ fn build_treemap_card(
     apps_snapshot: &[AppEntry],
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> Border {
-    let sidebar_w = if app.show_sidebar { 310.0 } else { 0.0 };
+    let sidebar_w = 310.0 * app.sidebar_anim_eased();
     let treemap_w = (app.window_size.width - sidebar_w - 110.0).max(360.0);
     let treemap_h = 185.0;
 

@@ -7,15 +7,17 @@ mod sidebar;
 mod startup_page;
 mod state;
 mod table_view;
+mod wheel_hook;
 
 use bcu_core::format_kb;
 use dialogs::attach_active_dialog;
 use leftovers_page::build_leftovers_page;
 use menus::{build_command_bar, build_menu_bar};
 use sidebar::build_right_sidebar;
-use startup_page::build_startup_page;
+use startup_page::{build_services_page, build_startup_page};
 use state::{BulkUninstallerApp, Message, NavSection};
 use std::rc::Rc;
+use std::time::Duration;
 use table_view::build_table_and_treemap;
 use windows_reactor::*;
 
@@ -24,6 +26,7 @@ impl Component for BulkUninstallerApp {
     type Message = Message;
 
     fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
+        wheel_hook::install_ctrl_wheel_hook(context.sender());
         let app = Self::new(true);
         app.trigger_scan(context);
         app
@@ -50,6 +53,7 @@ impl Component for BulkUninstallerApp {
         let page_content: View = match self.section {
             NavSection::Applications => self.view_applications_page(context),
             NavSection::Startup => build_startup_page(self, context),
+            NavSection::Services => build_services_page(self, context),
             NavSection::Leftovers => build_leftovers_page(self, context),
             NavSection::Settings => self.view_placeholder_page(
                 "Settings & Detection",
@@ -73,6 +77,11 @@ impl Component for BulkUninstallerApp {
                     .content("Startup Manager")
                     .icon(Icon::font("\u{E7E8}"))
                     .is_selected(self.section == NavSection::Startup),
+                NavigationViewItem::new()
+                    .tag(NavSection::Services.tag())
+                    .content("Windows Services")
+                    .icon(Icon::font("\u{E9F5}"))
+                    .is_selected(self.section == NavSection::Services),
                 NavigationViewItem::new()
                     .tag(NavSection::Leftovers.tag())
                     .content("Leftover Cleaner")
@@ -143,17 +152,23 @@ impl BulkUninstallerApp {
             );
         }
 
-        // Center split: Left = 21-column Table + Legend + Treemap, Right = Filter/Properties Sidebar
-        let center_view: View = if self.show_sidebar {
+        // Center split: Left = 21-column Table + Legend + Treemap, Right = Animated Filter/Properties Sidebar
+        let t = self.sidebar_anim_eased();
+        let center_view: View = if t > 0.005 {
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
-                .column_spacing(10.0)
+                .column_spacing(10.0 * t)
                 .children((
                     Border::new()
                         .grid_column(0)
                         .content(build_table_and_treemap(self, context)),
                     Border::new()
                         .grid_column(1)
+                        .width(295.0 * t)
+                        .opacity(t)
+                        .opacity_transition(Duration::from_millis(160))
+                        .translation((1.0 - t) * 24.0, 0.0)
+                        .translation_transition(Duration::from_millis(180))
                         .content(build_right_sidebar(self, context)),
                 ))
                 .into()
