@@ -166,6 +166,11 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
         } else {
             MenuItem::disabled("manual", "Uninstall manually (Junk scan)")
         },
+        if has_sel {
+            MenuItem::item("force_uninstall", "Force uninstall (Delete folder)")
+        } else {
+            MenuItem::disabled("force_uninstall", "Force uninstall (Delete folder)")
+        },
         if single_sel {
             MenuItem::item("open_regedit", "Open key in Regedit")
         } else {
@@ -185,6 +190,8 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
     ]);
 
     let tools_menu = make_menu(vec![
+        MenuItem::item("target_window", "Uninstall by window, file, or folder..."),
+        MenuItem::separator("t_sep0"),
         MenuItem::item("tool_startup", "Open Startup Manager"),
         MenuItem::item("tool_leftovers", "Clean up \"Program Files\" folders..."),
         MenuItem::separator("t_sep1"),
@@ -255,6 +262,10 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
                 .icon(Icon::font("\u{E70F}"))
                 .is_enabled(has_modify)
                 .on_click(context.message(Message::RunMenuAction("modify".to_string()))),
+            AppBarButton::new()
+                .label("Target window")
+                .icon(Icon::font("\u{E71E}"))
+                .on_click(context.message(Message::OpenTargetWindow)),
             AppBarSeparator::new(),
             AppBarButton::new()
                 .label("Properties")
@@ -277,6 +288,7 @@ pub fn build_row_context_menu(
     let mut items = vec![
         MenuItem::item("uninstall", "Uninstall"),
         MenuItem::item("quiet", "Uninstall quietly"),
+        MenuItem::item("force_uninstall", "Force uninstall (Delete folder)"),
         MenuItem::item("manual", "Uninstall manually (Junk scan)"),
         MenuItem::separator("sep1"),
     ];

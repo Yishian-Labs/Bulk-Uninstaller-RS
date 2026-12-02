@@ -10,4 +10,5 @@ license.workspace = true
 anyhow = { workspace = true }
 bcu-core = { path = "../bcu-core" }
 tracing = { workspace = true }
+windows = { workspace = true }
 windows-sys = { workspace = true }

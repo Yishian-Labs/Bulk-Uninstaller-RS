@@ -1122,3 +1122,31 @@ pub fn pick_save_file(
         None
     }
 }
+
+/// Opens a native Win32 folder picker dialog.
+pub fn pick_folder(title: &str) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{
+        SHBrowseForFolderW, SHGetPathFromIDListW, BIF_NEWDIALOGSTYLE, BIF_RETURNONLYFSDIRS,
+        BROWSEINFOW,
+    };
+    let title_w = to_wide(title);
+    let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    bi.lpszTitle = title_w.as_ptr();
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    let pidl = unsafe { SHBrowseForFolderW(&raw mut bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = [0u16; 4096];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) };
+    unsafe {
+        CoTaskMemFree(pidl.cast());
+    }
+    if ok != 0 {
+        let s = from_wide_nul(&buf);
+        (!s.is_empty()).then(|| PathBuf::from(s))
+    } else {
+        None
+    }
+}

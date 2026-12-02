@@ -7,6 +7,7 @@ pub mod lists;
 pub mod metadata;
 pub mod model;
 pub mod treemap;
+pub mod uninstaller;
 pub mod win32;
 
 pub use cache::CertificateCache;

@@ -6,9 +6,17 @@ use bcu_core::{
     DiscoveryConfig, Filter, FilterCondition, FilterPreset, RowCategoryColor, SortColumn,
     UninstallList, UninstallerType,
 };
+use bcu_core::uninstaller::{
+    capture_window_under_cursor, find_related_entries, find_running_processes_for_apps,
+    resolve_target_path, run_bulk_uninstall_task, sleep_computer, sort_intelligently,
+    terminate_processes, BulkUninstallEntry, RestorePointsMode, RunningAppProcess, TaskControl,
+    TargetMatchResult, UninstallProgressSnapshot, UninstallStatus, UninstallationSettings,
+};
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
-use windows_reactor::{Color, EncodedImage, WindowSize};
+use std::time::Duration;
+use windows_reactor::{Color, ComponentTimer, EncodedImage, WindowSize};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
@@ -45,6 +53,25 @@ pub enum ActiveDialog {
     EditNote,
     ClipboardTemplate,
     About,
+    TargetWindow,
+    UninstallWizard,
+    UninstallProgress,
+}
+
+#[derive(Default)]
+pub struct TargetWindowState {
+    pub path_draft: String,
+    pub countdown_secs: u8,
+    pub captured_window: Option<String>,
+    pub match_result: Option<TargetMatchResult>,
+}
+
+#[derive(Default)]
+pub struct WizardState {
+    pub entries: Vec<BulkUninstallEntry>,
+    pub related_candidates: Vec<(AppEntry, bool)>,
+    pub running_processes: Vec<RunningAppProcess>,
+    pub settings: UninstallationSettings,
 }
 
 #[derive(Clone)]
@@ -111,6 +138,38 @@ pub enum Message {
     CloseDialog,
     RunMenuAction(String),
     RunRowAction { app_id: String, action: String },
+
+    // Phase 3: Target Window / File / Folder
+    OpenTargetWindow,
+    TargetPathChanged(String),
+    StartWindowCaptureCountdown,
+    WindowCaptureTick,
+    PickTargetExecutable,
+    PickTargetFolder,
+    ResolveTargetDraft,
+    SelectMatchedTargetApp(String),
+    UninstallTargetResult,
+
+    // Phase 3: Uninstall Wizard & Progress
+    WizardToggleRelated(usize, bool),
+    WizardToggleEntryQuiet(usize, bool),
+    WizardToggleSimulate(bool),
+    WizardToggleIntelligentSort(bool),
+    WizardToggleConcurrent(bool),
+    WizardToggleRestorePoint(bool),
+    WizardToggleDisableProtection(bool),
+    WizardKillRunningProcesses,
+    WizardRefreshRunningProcesses,
+    StartBulkUninstall,
+    PollUninstallProgress,
+    UninstallTaskCompleted,
+    TogglePauseUninstall,
+    AbortUninstall,
+    SkipUninstallItem(String),
+    TerminateUninstallItem(String),
+    ToggleSleepWhenFinished(bool),
+    RetryFailedAsLoud,
+    CloseProgressDialog,
 }
 
 pub struct BulkUninstallerApp {
@@ -149,6 +208,16 @@ pub struct BulkUninstallerApp {
     pub note_draft: String,
     pub clipboard_template_draft: String,
 
+    // Phase 3 uninstaller & target state
+    pub target_state: TargetWindowState,
+    pub wizard: WizardState,
+    pub progress_control: Option<Arc<TaskControl>>,
+    pub progress_snapshot: UninstallProgressSnapshot,
+    pub capture_timer: Option<ComponentTimer>,
+    pub progress_timer: Option<ComponentTimer>,
+    pub last_run_was_simulated: bool,
+    pub sleep_when_finished: bool,
+
     pub status_note: String,
     pub window_size: WindowSize,
 }
@@ -185,6 +254,14 @@ impl BulkUninstallerApp {
             note_draft: String::new(),
             clipboard_template_draft:
                 "{DisplayName} | {DisplayVersion} | {Publisher} | {UninstallString}".to_string(),
+            target_state: TargetWindowState::default(),
+            wizard: WizardState::default(),
+            progress_control: None,
+            progress_snapshot: UninstallProgressSnapshot::default(),
+            capture_timer: None,
+            progress_timer: None,
+            last_run_was_simulated: false,
+            sleep_when_finished: false,
             status_note: "Scanning Windows applications...".to_string(),
             window_size: WindowSize {
                 width: 1440.0,
@@ -665,7 +742,327 @@ impl BulkUninstallerApp {
             Message::RunRowAction { app_id, action } => {
                 self.execute_action(Some(app_id), &action, context);
             }
+            Message::OpenTargetWindow => {
+                self.target_state = TargetWindowState::default();
+                self.dialog = ActiveDialog::TargetWindow;
+            }
+            Message::TargetPathChanged(p) => {
+                self.target_state.path_draft = p;
+            }
+            Message::StartWindowCaptureCountdown => {
+                self.target_state.countdown_secs = 3;
+                self.target_state.captured_window = Some("Move mouse over target window (3s)...".to_string());
+                self.capture_timer =
+                    Some(context.set_timeout(Duration::from_secs(1), Message::WindowCaptureTick));
+            }
+            Message::WindowCaptureTick => {
+                if self.dialog != ActiveDialog::TargetWindow || self.target_state.countdown_secs == 0 {
+                    self.capture_timer = None;
+                    return;
+                }
+                self.target_state.countdown_secs -= 1;
+                if self.target_state.countdown_secs > 0 {
+                    let s = self.target_state.countdown_secs;
+                    self.target_state.captured_window =
+                        Some(format!("Move mouse over target window ({s}s)..."));
+                    self.capture_timer =
+                        Some(context.set_timeout(Duration::from_secs(1), Message::WindowCaptureTick));
+                } else {
+                    self.capture_timer = None;
+                    if let Some(info) = capture_window_under_cursor(std::process::id()) {
+                        let path_str = info
+                            .exe_path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        self.target_state.captured_window = Some(format!(
+                            "Captured: {} (PID {})",
+                            if info.window_title.is_empty() {
+                                "Untitled Window"
+                            } else {
+                                &info.window_title
+                            },
+                            info.pid
+                        ));
+                        self.target_state.path_draft = path_str.clone();
+                        if !path_str.is_empty() {
+                            self.target_state.match_result =
+                                Some(resolve_target_path(&PathBuf::from(&path_str), &self.apps));
+                        }
+                    } else {
+                        self.target_state.captured_window =
+                            Some("Could not capture an external window under cursor.".to_string());
+                    }
+                }
+            }
+            Message::PickTargetExecutable => {
+                if let Some(p) = win32::pick_open_file(
+                    "Select Program Executable or Shortcut",
+                    &[("Executables & Shortcuts (*.exe;*.lnk)", "*.exe;*.lnk"), ("All Files", "*.*")],
+                ) {
+                    let s = p.to_string_lossy().to_string();
+                    self.target_state.path_draft = s;
+                    self.target_state.match_result = Some(resolve_target_path(&p, &self.apps));
+                }
+            }
+            Message::PickTargetFolder => {
+                if let Some(p) = win32::pick_folder("Select Application Installation Folder") {
+                    let s = p.to_string_lossy().to_string();
+                    self.target_state.path_draft = s;
+                    self.target_state.match_result = Some(resolve_target_path(&p, &self.apps));
+                }
+            }
+            Message::ResolveTargetDraft => {
+                let raw = self.target_state.path_draft.trim().trim_matches('"');
+                if !raw.is_empty() {
+                    self.target_state.match_result =
+                        Some(resolve_target_path(&PathBuf::from(raw), &self.apps));
+                }
+            }
+            Message::SelectMatchedTargetApp(app_id) => {
+                self.selected_ids.clear();
+                self.selected_ids.insert(app_id.clone());
+                self.primary_selected_id = Some(app_id);
+                self.dialog = ActiveDialog::None;
+                self.list_revision = self.list_revision.wrapping_add(1);
+                self.status_note = "Selected targeted application in list.".to_string();
+            }
+            Message::UninstallTargetResult => {
+                match self.target_state.match_result.clone() {
+                    Some(TargetMatchResult::MatchedExisting { app_id, .. }) => {
+                        if let Some(app) = self.apps.iter().find(|a| a.id == app_id).cloned() {
+                            self.open_wizard_for_apps(vec![app], false, false);
+                        }
+                    }
+                    Some(TargetMatchResult::SyntheticEntry { app, .. }) => {
+                        self.open_wizard_for_apps(vec![app], false, true);
+                    }
+                    _ => {}
+                }
+            }
+            Message::WizardToggleRelated(idx, checked) => {
+                if let Some((app, flag)) = self.wizard.related_candidates.get_mut(idx) {
+                    *flag = checked;
+                    let id = app.id.clone();
+                    if checked {
+                        if !self.wizard.entries.iter().any(|e| e.app.id == id) {
+                            let auto_avail = self.wizard.settings.automatizer_exe.is_some();
+                            let entry = BulkUninstallEntry::from_app(
+                                app.clone(),
+                                self.wizard.settings.prefer_quiet,
+                                auto_avail,
+                            );
+                            self.wizard.entries.push(entry);
+                        }
+                    } else {
+                        self.wizard.entries.retain(|e| e.app.id != id);
+                    }
+                    self.refresh_wizard_running_processes();
+                }
+            }
+            Message::WizardToggleEntryQuiet(idx, quiet) => {
+                if let Some(e) = self.wizard.entries.get_mut(idx) {
+                    if e.quiet_possible {
+                        e.is_quiet = quiet;
+                    }
+                }
+            }
+            Message::WizardToggleSimulate(v) => self.wizard.settings.simulate = v,
+            Message::WizardToggleIntelligentSort(v) => {
+                self.wizard.settings.intelligent_sorting = v;
+                if v {
+                    sort_intelligently(&mut self.wizard.entries);
+                }
+            }
+            Message::WizardToggleConcurrent(v) => self.wizard.settings.concurrency_enabled = v,
+            Message::WizardToggleRestorePoint(v) => {
+                self.wizard.settings.restore_points_mode = if v {
+                    RestorePointsMode::Always
+                } else {
+                    RestorePointsMode::Never
+                };
+            }
+            Message::WizardToggleDisableProtection(v) => {
+                self.wizard.settings.disable_protection = v;
+            }
+            Message::WizardRefreshRunningProcesses => self.refresh_wizard_running_processes(),
+            Message::WizardKillRunningProcesses => {
+                let pids: Vec<u32> = self.wizard.running_processes.iter().map(|p| p.pid).collect();
+                let killed = terminate_processes(&pids);
+                self.refresh_wizard_running_processes();
+                self.status_note = format!("Terminated {killed} running process(es).");
+            }
+            Message::StartBulkUninstall => {
+                if self.wizard.entries.is_empty() {
+                    self.dialog = ActiveDialog::None;
+                    return;
+                }
+                let queue = std::mem::take(&mut self.wizard.entries);
+                let settings = self.wizard.settings.clone();
+                self.begin_uninstall_queue(queue, settings, context);
+            }
+            Message::PollUninstallProgress => {
+                if let Some(ctrl) = &self.progress_control {
+                    self.progress_snapshot = ctrl.snapshot();
+                    if !self.progress_snapshot.finished {
+                        self.progress_timer = Some(context.set_timeout(
+                            Duration::from_millis(180),
+                            Message::PollUninstallProgress,
+                        ));
+                    } else {
+                        self.progress_timer = None;
+                        self.status_note = self.progress_snapshot.status_line.clone();
+                    }
+                } else {
+                    self.progress_timer = None;
+                }
+            }
+            Message::UninstallTaskCompleted => {
+                if let Some(ctrl) = &self.progress_control {
+                    self.progress_snapshot = ctrl.snapshot();
+                }
+                self.status_note = self.progress_snapshot.status_line.clone();
+                if self.sleep_when_finished
+                    && !self.progress_snapshot.aborted
+                    && !self.last_run_was_simulated
+                {
+                    let _ = sleep_computer();
+                }
+            }
+            Message::TogglePauseUninstall => {
+                if let Some(ctrl) = &self.progress_control {
+                    let cur = ctrl.paused.load(std::sync::atomic::Ordering::Acquire);
+                    ctrl.set_paused(!cur);
+                    self.progress_snapshot = ctrl.snapshot();
+                }
+            }
+            Message::AbortUninstall => {
+                if let Some(ctrl) = &self.progress_control {
+                    ctrl.abort();
+                    self.progress_snapshot = ctrl.snapshot();
+                }
+            }
+            Message::SkipUninstallItem(id) => {
+                if let Some(ctrl) = &self.progress_control {
+                    ctrl.request_skip(&id);
+                }
+            }
+            Message::TerminateUninstallItem(id) => {
+                if let Some(ctrl) = &self.progress_control {
+                    ctrl.request_terminate(&id);
+                }
+            }
+            Message::ToggleSleepWhenFinished(v) => self.sleep_when_finished = v,
+            Message::RetryFailedAsLoud => {
+                let failed_ids: HashSet<String> = self
+                    .progress_snapshot
+                    .entries
+                    .iter()
+                    .filter(|v| v.status == UninstallStatus::Failed)
+                    .map(|v| v.id.clone())
+                    .collect();
+                let retry_apps: Vec<AppEntry> = self
+                    .apps
+                    .iter()
+                    .filter(|a| failed_ids.contains(&a.id))
+                    .cloned()
+                    .collect();
+                if !retry_apps.is_empty() {
+                    let mut settings = self.wizard.settings.clone();
+                    settings.prefer_quiet = false;
+                    let queue: Vec<BulkUninstallEntry> = retry_apps
+                        .into_iter()
+                        .map(|a| BulkUninstallEntry::from_app(a, false, settings.automatizer_exe.is_some()))
+                        .collect();
+                    self.begin_uninstall_queue(queue, settings, context);
+                }
+            }
+            Message::CloseProgressDialog => {
+                let should_rescan =
+                    !self.last_run_was_simulated && self.progress_snapshot.completed_count > 0;
+                self.dialog = ActiveDialog::None;
+                if should_rescan {
+                    self.handle_message(Message::StartScan, context);
+                }
+            }
         }
+    }
+
+    fn open_wizard_for_apps(&mut self, selected: Vec<AppEntry>, quiet: bool, force_delete: bool) {
+        if selected.is_empty() {
+            self.status_note = "Select at least one application first.".to_string();
+            return;
+        }
+        let mut settings = UninstallationSettings::default();
+        settings.prefer_quiet = quiet;
+        let auto_avail = settings.automatizer_exe.is_some();
+
+        let sel_ids: HashSet<String> = selected.iter().map(|a| a.id.clone()).collect();
+        let related_candidates: Vec<(AppEntry, bool)> = find_related_entries(&sel_ids, &self.apps)
+            .into_iter()
+            .cloned()
+            .map(|a| (a, false))
+            .collect();
+
+        let mut entries: Vec<BulkUninstallEntry> = selected
+            .into_iter()
+            .map(|app| {
+                let mut e = BulkUninstallEntry::from_app(app, quiet, auto_avail);
+                if force_delete {
+                    e.force_delete_only = true;
+                    e.is_quiet = true;
+                    e.quiet_possible = true;
+                    e.uninstall_possible = e.app.install_location.is_some();
+                }
+                e
+            })
+            .collect();
+
+        if settings.intelligent_sorting {
+            sort_intelligently(&mut entries);
+        }
+
+        self.wizard = WizardState {
+            entries,
+            related_candidates,
+            running_processes: Vec::new(),
+            settings,
+        };
+        self.refresh_wizard_running_processes();
+        self.dialog = ActiveDialog::UninstallWizard;
+    }
+
+    fn refresh_wizard_running_processes(&mut self) {
+        let wizard_apps: Vec<AppEntry> = self
+            .wizard
+            .entries
+            .iter()
+            .map(|e| e.app.clone())
+            .collect();
+        self.wizard.running_processes = find_running_processes_for_apps(&wizard_apps);
+    }
+
+    fn begin_uninstall_queue(
+        &mut self,
+        queue: Vec<BulkUninstallEntry>,
+        settings: UninstallationSettings,
+        context: &windows_reactor::ComponentContext<Self>,
+    ) {
+        let ctrl = TaskControl::new(&queue);
+        self.progress_snapshot = ctrl.snapshot();
+        self.progress_control = Some(Arc::clone(&ctrl));
+        self.last_run_was_simulated = settings.simulate;
+        self.dialog = ActiveDialog::UninstallProgress;
+
+        let ctrl_bg = Arc::clone(&ctrl);
+        context.spawn_background(move |_cancel| {
+            let _ = run_bulk_uninstall_task(queue, settings, ctrl_bg);
+            Message::UninstallTaskCompleted
+        });
+        self.progress_timer = Some(context.set_timeout(
+            Duration::from_millis(180),
+            Message::PollUninstallProgress,
+        ));
     }
 
     fn execute_action(
@@ -789,11 +1186,40 @@ impl BulkUninstallerApp {
             "tool_cleanmgr" => win32::open_url_or_path("cleanmgr.exe"),
             "tool_rstrui" => win32::open_url_or_path("rstrui.exe"),
             "about" => self.handle_message(Message::OpenAbout, context),
-            "uninstall" | "quiet" | "manual" | "modify" => {
-                let count = self.effective_selected_apps(target_id.as_deref()).len();
-                self.status_note = format!(
-                    "Queued [{action}] for {count} app(s) — Phase 3 uninstaller engine will execute this."
-                );
+            "target_window" => self.handle_message(Message::OpenTargetWindow, context),
+            "uninstall" => {
+                let apps: Vec<AppEntry> = self
+                    .effective_selected_apps(target_id.as_deref())
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                self.open_wizard_for_apps(apps, false, false);
+            }
+            "quiet" => {
+                let apps: Vec<AppEntry> = self
+                    .effective_selected_apps(target_id.as_deref())
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                self.open_wizard_for_apps(apps, true, false);
+            }
+            "force_uninstall" | "manual" => {
+                let apps: Vec<AppEntry> = self
+                    .effective_selected_apps(target_id.as_deref())
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                self.open_wizard_for_apps(apps, false, action == "force_uninstall");
+            }
+            "modify" => {
+                if let Some(app) = self.effective_selected_apps(target_id.as_deref()).first() {
+                    if let Some(cmd) = app.modify_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let _ = std::process::Command::new("cmd.exe")
+                            .args(["/C", cmd])
+                            .spawn();
+                        self.status_note = format!("Launched Modify for {}", app.display_name);
+                    }
+                }
             }
             _ => {}
         }
