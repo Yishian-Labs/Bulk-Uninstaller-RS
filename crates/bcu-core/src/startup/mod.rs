@@ -25,7 +25,6 @@ use windows_sys::Win32::System::Services::{
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 const DELETE_ACCESS: u32 = 0x0001_0000;
 
 const STARTUP_ENABLED_BYTES: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -347,7 +346,7 @@ pub fn discover_scheduled_tasks() -> Vec<StartupEntryItem> {
     );
     let Ok(output) = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+        .creation_flags(CREATE_NO_WINDOW | 0x0000_4000)
         .output()
     else {
         return Vec::new();

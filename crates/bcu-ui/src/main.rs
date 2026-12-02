@@ -38,11 +38,7 @@ impl Component for BulkUninstallerApp {
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
         context.window_visuals(
             WindowVisuals::new()
-                .backdrop(if self.use_mica {
-                    SystemBackdrop::Mica
-                } else {
-                    SystemBackdrop::None
-                })
+                .backdrop(SystemBackdrop::Mica)
                 .client_size(1440.0, 860.0)
                 .constraints(WindowConstraints {
                     min_width: Some(980.0),
@@ -52,7 +48,6 @@ impl Component for BulkUninstallerApp {
                 }),
         );
         context.on_window_size(context.callback(Message::WindowResized));
-        context.on_color_scheme(context.callback(Message::ColorSchemeChanged));
 
         let page_content: View = match self.section {
             NavSection::Applications => self.view_applications_page(context),
@@ -106,7 +101,7 @@ impl Component for BulkUninstallerApp {
             }))
             .content(page_content);
 
-        let shell_grid = Grid::new()
+        let shell = Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
             .children((
                 Border::new()
@@ -115,19 +110,8 @@ impl Component for BulkUninstallerApp {
                 Border::new().grid_row(1).content(nav),
             ));
 
-        let shell: View = if self.use_mica {
-            shell_grid.into()
-        } else {
-            let bg = if self.color_scheme == ColorScheme::Light {
-                Color::argb(255, 243, 243, 243)
-            } else {
-                Color::argb(255, 32, 32, 34)
-            };
-            Border::new().background(bg).content(shell_grid).into()
-        };
-
-        let framed = context.window_frame("Bulk Uninstaller RS", shell);
-        attach_active_dialog(framed, self, context)
+        context.window_title("Bulk Uninstaller RS");
+        attach_active_dialog(shell.into(), self, context)
     }
 }
 
