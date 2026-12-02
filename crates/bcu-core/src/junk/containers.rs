@@ -123,6 +123,20 @@ pub fn delete_junk_nodes(
     move_to_trash: bool,
     backup_dir: Option<&Path>,
 ) -> JunkCleanupReport {
+    delete_junk_nodes_with_progress(nodes, move_to_trash, backup_dir, |_, _, _| {})
+}
+
+/// Same as `delete_junk_nodes`, ordering `Startup` entries first (matching BCUninstaller)
+/// and invoking `on_progress(done, total, current_target)` as each node is processed.
+pub fn delete_junk_nodes_with_progress<F>(
+    nodes: &[&JunkNode],
+    move_to_trash: bool,
+    backup_dir: Option<&Path>,
+    mut on_progress: F,
+) -> JunkCleanupReport
+where
+    F: FnMut(usize, usize, &str),
+{
     let mut report = JunkCleanupReport::default();
 
     let reg_backup = export_junk_reg_backup(nodes);
@@ -141,7 +155,18 @@ pub fn delete_junk_nodes(
         }
     }
 
-    for node in nodes {
+    // BCU executes Startup removals before FileSystem & Registry deletions.
+    let mut ordered: Vec<&JunkNode> = nodes.to_vec();
+    ordered.sort_by_key(|n| match n.kind {
+        JunkKind::Startup { .. } => 0u8,
+        JunkKind::FileSystem { .. } => 1u8,
+        JunkKind::RegistryValue { .. } | JunkKind::RegistryKey { .. } => 2u8,
+    });
+    let total = ordered.len();
+
+    for (idx, node) in ordered.iter().enumerate() {
+        let target_label = node.kind.display_target();
+        on_progress(idx, total, &target_label);
         let res = match &node.kind {
             JunkKind::FileSystem { path, is_dir, .. } => {
                 if *is_dir && !is_safe_delete_root(path) {
@@ -184,9 +209,10 @@ pub fn delete_junk_nodes(
             }
             Err(err) => {
                 report.failed_count += 1;
-                report.errors.push(format!("{}: {err}", node.kind.display_target()));
+                report.errors.push(format!("{target_label}: {err}"));
             }
         }
+        on_progress(idx + 1, total, &target_label);
     }
 
     report

@@ -9,7 +9,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileAttributesW, SetFileAttributesW, FILE_ATTRIBUTE_READONLY, INVALID_FILE_ATTRIBUTES,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, Process32FirstW, Process32NextW,
+    MODULEENTRY32W, PROCESSENTRY32W, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -104,24 +105,117 @@ fn delete_recursive(path: &Path, removed: &mut usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Enumerates active processes running inside `apps`' installation directories or sorted executables.
+fn is_system_process_dir(lower: &str) -> bool {
+    let sys_roots = [
+        std::env::var("WINDIR").ok(),
+        std::env::var("SYSTEMROOT").ok(),
+    ];
+    for root in sys_roots.into_iter().flatten() {
+        let r = root.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if !r.is_empty() && (lower == r || lower.starts_with(&format!("{r}\\"))) {
+            return true;
+        }
+    }
+    false
+}
+
+fn process_loads_target_module(pid: u32, dirs: &[String], exact_exes: &[String]) -> bool {
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return false;
+    }
+    let mut me: MODULEENTRY32W = unsafe { std::mem::zeroed() };
+    me.dwSize = size_of::<MODULEENTRY32W>() as u32;
+    let mut matched = false;
+    if unsafe { Module32FirstW(snap, &raw mut me) } != 0 {
+        loop {
+            let mod_path = from_wide_nul(&me.szExePath).to_ascii_lowercase();
+            if !mod_path.is_empty()
+                && !is_system_process_dir(&mod_path)
+                && (dirs.iter().any(|d| mod_path.starts_with(d))
+                    || exact_exes.iter().any(|e| e == &mod_path))
+            {
+                matched = true;
+                break;
+            }
+            if unsafe { Module32NextW(snap, &raw mut me) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe {
+        CloseHandle(snap);
+    }
+    matched
+}
+
+/// Enumerates active processes running inside `apps`' installation/uninstaller directories,
+/// executables, or loaded DLL modules (`AppUninstaller.GetRelatedProcessIds` parity).
 pub fn find_running_processes_for_apps(apps: &[AppEntry]) -> Vec<RunningAppProcess> {
+    find_running_processes_for_apps_ex(apps, false)
+}
+
+/// Same as `find_running_processes_for_apps`, with explicit `do_not_kill_steam` flag.
+pub fn find_running_processes_for_apps_ex(
+    apps: &[AppEntry],
+    do_not_kill_steam: bool,
+) -> Vec<RunningAppProcess> {
     let mut dirs: Vec<String> = Vec::new();
     let mut exact_exes: Vec<String> = Vec::new();
     for app in apps {
-        if let Some(loc) = app.install_location.as_ref() {
-            let s = loc
-                .to_string_lossy()
-                .trim_end_matches(['\\', '/'])
-                .to_ascii_lowercase();
-            if s.len() > 3 {
-                dirs.push(format!("{s}\\"));
+        for loc_opt in [&app.install_location, &app.uninstaller_location] {
+            if let Some(loc) = loc_opt.as_ref() {
+                let s = loc
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_ascii_lowercase();
+                if s.len() > 3 && !is_system_process_dir(&s) && !dirs.iter().any(|d| d == &format!("{s}\\")) {
+                    dirs.push(format!("{s}\\"));
+                }
             }
         }
         for exe in &app.sorted_executables {
-            exact_exes.push(exe.to_string_lossy().to_ascii_lowercase());
+            let lower = exe.to_string_lossy().to_ascii_lowercase();
+            if !is_system_process_dir(&lower) && !exact_exes.contains(&lower) {
+                exact_exes.push(lower);
+            }
         }
     }
+    scan_processes_matching(&dirs, &exact_exes, do_not_kill_steam)
+}
+
+/// Enumerates running processes or loaded DLL modules under arbitrary filesystem paths
+/// (used prior to junk cleanup in `JunkRemoveWindow`).
+pub fn find_running_processes_for_paths(paths: &[PathBuf]) -> Vec<RunningAppProcess> {
+    let mut dirs: Vec<String> = Vec::new();
+    let mut exact_exes: Vec<String> = Vec::new();
+    for p in paths {
+        let s = p
+            .to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase();
+        if s.len() <= 3 || is_system_process_dir(&s) {
+            continue;
+        }
+        if p.is_dir() {
+            let dir_s = format!("{s}\\");
+            if !dirs.contains(&dir_s) {
+                dirs.push(dir_s);
+            }
+        } else if s.ends_with(".exe") || s.ends_with(".dll") {
+            if !exact_exes.contains(&s) {
+                exact_exes.push(s);
+            }
+        }
+    }
+    scan_processes_matching(&dirs, &exact_exes, true)
+}
+
+fn scan_processes_matching(
+    dirs: &[String],
+    exact_exes: &[String],
+    do_not_kill_steam: bool,
+) -> Vec<RunningAppProcess> {
     if dirs.is_empty() && exact_exes.is_empty() {
         return Vec::new();
     }
@@ -139,15 +233,20 @@ pub fn find_running_processes_for_apps(apps: &[AppEntry]) -> Vec<RunningAppProce
         loop {
             let pid = pe.th32ProcessID;
             if pid > 4 && pid != current_pid {
-                if let Some(exe_path) = query_process_image_path(pid) {
-                    let lower = exe_path.to_string_lossy().to_ascii_lowercase();
-                    if dirs.iter().any(|d| lower.starts_with(d))
-                        || exact_exes.iter().any(|e| e == &lower)
-                    {
+                let exe_name = from_wide_nul(&pe.szExeFile);
+                if !(do_not_kill_steam && exe_name.eq_ignore_ascii_case("steam.exe")) {
+                    let exe_path = query_process_image_path(pid);
+                    let direct_hit = exe_path.as_ref().is_some_and(|p| {
+                        let lower = p.to_string_lossy().to_ascii_lowercase();
+                        !is_system_process_dir(&lower)
+                            && (dirs.iter().any(|d| lower.starts_with(d))
+                                || exact_exes.iter().any(|e| e == &lower))
+                    });
+                    if direct_hit || process_loads_target_module(pid, dirs, exact_exes) {
                         out.push(RunningAppProcess {
                             pid,
-                            exe_name: from_wide_nul(&pe.szExeFile),
-                            exe_path: Some(exe_path),
+                            exe_name,
+                            exe_path,
                         });
                     }
                 }
@@ -161,6 +260,10 @@ pub fn find_running_processes_for_apps(apps: &[AppEntry]) -> Vec<RunningAppProce
         CloseHandle(snap);
     }
     out
+}
+
+pub fn terminate_single_process(pid: u32) -> bool {
+    terminate_processes(&[pid]) == 1
 }
 
 pub fn terminate_processes(pids: &[u32]) -> usize {

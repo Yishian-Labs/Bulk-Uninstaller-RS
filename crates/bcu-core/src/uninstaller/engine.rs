@@ -139,9 +139,14 @@ impl BulkUninstallEntry {
             },
             is_quiet: self.is_quiet,
             quiet_possible: self.quiet_possible,
+            is_protected: self.app.is_protected,
+            uninstall_possible: self.uninstall_possible,
             status: self.status,
             error_message: self.error_message.clone(),
             estimated_size_kb: self.app.estimated_size_kb,
+            install_location: self.app.install_location.clone(),
+            uninstaller_location: self.app.uninstaller_location.clone(),
+            registry_path: self.app.registry_path.clone(),
         }
     }
 }
@@ -154,9 +159,14 @@ pub struct BulkUninstallEntryView {
     pub kind_label: String,
     pub is_quiet: bool,
     pub quiet_possible: bool,
+    pub is_protected: bool,
+    pub uninstall_possible: bool,
     pub status: UninstallStatus,
     pub error_message: Option<String>,
     pub estimated_size_kb: u64,
+    pub install_location: Option<PathBuf>,
+    pub uninstaller_location: Option<PathBuf>,
+    pub registry_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,10 +175,12 @@ pub struct UninstallProgressSnapshot {
     pub paused: bool,
     pub aborted: bool,
     pub finished: bool,
+    pub can_walk_away: bool,
     pub total_count: usize,
     pub done_count: usize,
     pub completed_count: usize,
     pub failed_count: usize,
+    pub failed_silent_count: usize,
     pub skipped_count: usize,
     pub status_line: String,
     pub restore_point_status: Option<String>,
@@ -179,6 +191,9 @@ pub struct TaskControl {
     pub aborted: AtomicBool,
     skip_ids: Mutex<HashSet<String>>,
     terminate_ids: Mutex<HashSet<String>>,
+    force_run_ids: Mutex<HashSet<String>>,
+    force_finish_ids: Mutex<HashSet<String>>,
+    live_settings: Mutex<UninstallationSettings>,
     snapshot: Mutex<UninstallProgressSnapshot>,
 }
 
@@ -187,13 +202,18 @@ impl TaskControl {
         let views: Vec<BulkUninstallEntryView> =
             initial_entries.iter().map(BulkUninstallEntry::view).collect();
         let total_count = views.len();
+        let can_walk_away = compute_can_walk_away(&views);
         Arc::new(Self {
             paused: AtomicBool::new(false),
             aborted: AtomicBool::new(false),
             skip_ids: Mutex::new(HashSet::new()),
             terminate_ids: Mutex::new(HashSet::new()),
+            force_run_ids: Mutex::new(HashSet::new()),
+            force_finish_ids: Mutex::new(HashSet::new()),
+            live_settings: Mutex::new(UninstallationSettings::default()),
             snapshot: Mutex::new(UninstallProgressSnapshot {
                 entries: views,
+                can_walk_away,
                 total_count,
                 status_line: "Initializing uninstallation queue...".to_string(),
                 ..Default::default()
@@ -221,6 +241,31 @@ impl TaskControl {
         }
     }
 
+    pub fn request_force_run(&self, app_id: &str) {
+        if let Ok(mut guard) = self.force_run_ids.lock() {
+            guard.insert(app_id.to_string());
+        }
+    }
+
+    pub fn request_force_finish(&self, app_id: &str) {
+        if let Ok(mut guard) = self.force_finish_ids.lock() {
+            guard.insert(app_id.to_string());
+        }
+    }
+
+    pub fn update_live_settings(&self, settings: UninstallationSettings) {
+        if let Ok(mut guard) = self.live_settings.lock() {
+            *guard = settings;
+        }
+    }
+
+    pub fn live_settings(&self) -> UninstallationSettings {
+        self.live_settings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
     fn take_skip(&self, app_id: &str) -> bool {
         self.skip_ids
             .lock()
@@ -230,6 +275,20 @@ impl TaskControl {
 
     fn take_terminate(&self, app_id: &str) -> bool {
         self.terminate_ids
+            .lock()
+            .map(|mut g| g.remove(app_id))
+            .unwrap_or(false)
+    }
+
+    fn take_force_run(&self, app_id: &str) -> bool {
+        self.force_run_ids
+            .lock()
+            .map(|mut g| g.remove(app_id))
+            .unwrap_or(false)
+    }
+
+    fn take_force_finish(&self, app_id: &str) -> bool {
+        self.force_finish_ids
             .lock()
             .map(|mut g| g.remove(app_id))
             .unwrap_or(false)
@@ -259,20 +318,27 @@ impl TaskControl {
             .iter()
             .filter(|v| matches!(v.status, UninstallStatus::Failed | UninstallStatus::Protected))
             .count();
+        let failed_silent_count = views
+            .iter()
+            .filter(|v| v.status == UninstallStatus::Failed && v.is_quiet)
+            .count();
         let skipped_count = views
             .iter()
             .filter(|v| v.status == UninstallStatus::Skipped)
             .count();
         let done_count = completed_count + failed_count + skipped_count;
+        let can_walk_away = !finished && compute_can_walk_away(&views);
         if let Ok(mut g) = self.snapshot.lock() {
             g.entries = views;
             g.paused = self.paused.load(Ordering::Acquire);
             g.aborted = self.aborted.load(Ordering::Acquire);
             g.finished = finished;
+            g.can_walk_away = can_walk_away;
             g.total_count = total_count;
             g.done_count = done_count;
             g.completed_count = completed_count;
             g.failed_count = failed_count;
+            g.failed_silent_count = failed_silent_count;
             g.skipped_count = skipped_count;
             g.status_line = status_line.into();
             if restore_point_status.is_some() {
@@ -280,6 +346,22 @@ impl TaskControl {
             }
         }
     }
+}
+
+fn compute_can_walk_away(views: &[BulkUninstallEntryView]) -> bool {
+    let mut any_pending = false;
+    for v in views {
+        if matches!(
+            v.status,
+            UninstallStatus::Waiting | UninstallStatus::Uninstalling | UninstallStatus::Paused
+        ) {
+            any_pending = true;
+            if !v.is_quiet {
+                return false;
+            }
+        }
+    }
+    any_pending
 }
 
 pub fn is_quiet_capable(app: &AppEntry, automatizer_available: bool) -> bool {
@@ -978,6 +1060,11 @@ fn is_ignored_spawn(exe_name_lower: &str) -> bool {
     )
 }
 
+/// Executes configured shell hook commands sequentially.
+pub fn run_shell_commands(commands: &[String], simulate: bool) {
+    run_shell_hooks(commands, simulate);
+}
+
 fn run_shell_hooks(commands: &[String], simulate: bool) {
     for raw in commands {
         let cmd = raw.trim();
@@ -1247,12 +1334,18 @@ fn execute_single_entry(
             let mut stall_ticks = 0u32;
             let mut last_sample = Instant::now();
             let mut aborted_or_skipped = false;
+            let mut terminated_by_user = false;
+            let mut force_finished = false;
             let mut timed_out_stuck = false;
             let mut root_exit: Option<i32> = None;
 
             loop {
                 if control.aborted.load(Ordering::Acquire) || control.take_skip(&entry.app.id) {
                     aborted_or_skipped = true;
+                    break;
+                }
+                if control.take_force_finish(&entry.app.id) {
+                    force_finished = true;
                     break;
                 }
                 if control.take_terminate(&entry.app.id) {
@@ -1263,7 +1356,7 @@ fn execute_single_entry(
                     } else {
                         let _ = child.kill();
                     }
-                    aborted_or_skipped = true;
+                    terminated_by_user = true;
                     break;
                 }
 
@@ -1407,6 +1500,12 @@ fn execute_single_entry(
                 entry.status = UninstallStatus::Failed;
                 entry.error_message =
                     Some("Quiet uninstaller timed out (idle CPU <= 1% & I/O <= 10 KB/s for ~30s)".to_string());
+            } else if force_finished {
+                entry.status = UninstallStatus::Completed;
+                entry.error_message = None;
+            } else if terminated_by_user {
+                entry.status = UninstallStatus::Failed;
+                entry.error_message = Some("Terminated by user".to_string());
             } else if aborted_or_skipped {
                 entry.status = UninstallStatus::Skipped;
                 entry.error_message = Some("Skipped or aborted by user".to_string());
@@ -1443,12 +1542,25 @@ fn count_running_msiexec() -> usize {
         .count()
 }
 
-/// Runs a full `BulkUninstallTask` sequentially or with BCU's concurrency + collision guards.
+/// Runs a full `BulkUninstallTask` sequentially or with BCU's concurrency + collision guards,
+/// managing restore point and shell hooks internally (used by CLI & standalone runs).
 pub fn run_bulk_uninstall_task(
-    mut entries: Vec<BulkUninstallEntry>,
+    entries: Vec<BulkUninstallEntry>,
     settings: UninstallationSettings,
     control: Arc<TaskControl>,
 ) -> Vec<BulkUninstallEntry> {
+    run_bulk_uninstall_task_managed(entries, settings, control, true)
+}
+
+/// Runs a `BulkUninstallTask` with optional external lifecycle management of System Restore
+/// and pre/post shell hooks (used by the multi-window GUI flow).
+pub fn run_bulk_uninstall_task_managed(
+    mut entries: Vec<BulkUninstallEntry>,
+    settings: UninstallationSettings,
+    control: Arc<TaskControl>,
+    manage_restore_and_hooks: bool,
+) -> Vec<BulkUninstallEntry> {
+    control.update_live_settings(settings.clone());
     if settings.intelligent_sorting {
         sort_intelligently(&mut entries);
     }
@@ -1459,7 +1571,7 @@ pub fn run_bulk_uninstall_task(
         None,
     );
 
-    let _shutdown_guard = if settings.prevent_shutdown && !settings.simulate {
+    let _shutdown_guard = if manage_restore_and_hooks && settings.prevent_shutdown && !settings.simulate {
         Some(ShutdownPreventer::acquire(
             "Bulk-Uninstaller-RS is uninstalling applications",
         ))
@@ -1469,7 +1581,7 @@ pub fn run_bulk_uninstall_task(
 
     let mut restore_guard: Option<RestorePointGuard> = None;
     let mut rp_status = None;
-    if settings.restore_points_mode == RestorePointsMode::Always && !settings.simulate {
+    if manage_restore_and_hooks && settings.restore_points_mode == RestorePointsMode::Always && !settings.simulate {
         match RestorePointGuard::begin("Bulk-Uninstaller-RS Batch Uninstall") {
             Ok(g) => {
                 restore_guard = Some(g);
@@ -1480,21 +1592,27 @@ pub fn run_bulk_uninstall_task(
             }
         }
     }
-    control.publish(&entries, "Running pre-uninstall commands...", false, rp_status);
-    run_shell_hooks(&settings.pre_commands, settings.simulate);
+    if manage_restore_and_hooks {
+        control.publish(&entries, "Running pre-uninstall commands...", false, rp_status);
+        run_shell_hooks(&settings.pre_commands, settings.simulate);
+    } else {
+        control.publish(&entries, "Uninstalling selected applications...", false, rp_status);
+    }
 
     let baseline_pids = snapshot_all_pids();
-    let max_conc = if settings.concurrency_enabled {
-        settings.max_concurrent.clamp(1, 10)
-    } else {
-        1
-    };
 
     let state = Arc::new(Mutex::new(entries));
     let running_indices = Arc::new(Mutex::new(HashSet::<usize>::new()));
     let mut handles = Vec::new();
 
     loop {
+        let cur_settings = control.live_settings();
+        let max_conc = if cur_settings.concurrency_enabled {
+            cur_settings.max_concurrent.clamp(1, 10)
+        } else {
+            1
+        };
+
         if control.aborted.load(Ordering::Acquire) {
             let mut g = state.lock().unwrap();
             for item in g.iter_mut() {
@@ -1509,7 +1627,13 @@ pub fn run_bulk_uninstall_task(
 
         if control.paused.load(Ordering::Acquire) {
             {
-                let g = state.lock().unwrap();
+                let mut g = state.lock().unwrap();
+                for item in g.iter_mut() {
+                    if item.status == UninstallStatus::Waiting && control.take_skip(&item.app.id) {
+                        item.status = UninstallStatus::Skipped;
+                        item.error_message = Some("Skipped by user".to_string());
+                    }
+                }
                 control.publish(&g, "Paused — waiting to resume...", false, None);
             }
             std::thread::sleep(Duration::from_millis(200));
@@ -1518,9 +1642,27 @@ pub fn run_bulk_uninstall_task(
 
         let launched_one = {
             let mut g = state.lock().unwrap();
+            let mut changed_status = false;
+            for item in g.iter_mut() {
+                if item.status == UninstallStatus::Waiting && control.take_skip(&item.app.id) {
+                    item.status = UninstallStatus::Skipped;
+                    item.error_message = Some("Skipped by user".to_string());
+                    changed_status = true;
+                }
+            }
+            if changed_status {
+                control.publish(&g, "Updated queue...", false, None);
+            }
+
             let mut running = running_indices.lock().unwrap();
             let active_count = running.len();
-            if active_count < max_conc {
+
+            // Check explicit RunNow overrides first (bypasses concurrency/collision limits)
+            let mut picked_idx = g
+                .iter()
+                .position(|e| e.status == UninstallStatus::Waiting && control.take_force_run(&e.app.id));
+
+            if picked_idx.is_none() && active_count < max_conc {
                 let running_meta: Vec<(UninstallerType, bool)> = running
                     .iter()
                     .map(|&idx| (g[idx].app.uninstaller_kind, g[idx].is_quiet))
@@ -1529,19 +1671,18 @@ pub fn run_bulk_uninstall_task(
                     running.iter().map(|&idx| &g[idx].app).collect();
                 let msi_procs = count_running_msiexec();
 
-                let mut picked_idx = None;
                 for idx in 0..g.len() {
                     if g[idx].status != UninstallStatus::Waiting {
                         continue;
                     }
-                    if !settings.concurrency_enabled && active_count > 0 {
+                    if !cur_settings.concurrency_enabled && active_count > 0 {
                         break;
                     }
                     if check_type_collision(
                         g[idx].app.uninstaller_kind,
                         g[idx].is_quiet,
                         &running_meta,
-                        settings.one_loud_limit,
+                        cur_settings.one_loud_limit,
                     ) {
                         continue;
                     }
@@ -1553,54 +1694,51 @@ pub fn run_bulk_uninstall_task(
                 }
 
                 // Fallback: if workers are completely idle (0 running) and something is still Waiting
-                // (e.g., an external msiexec was detected), allow 1 item through once active_count == 0
-                // except when blocked by external msiexec rule. Actually allow waiting entries when 0 running.
                 if picked_idx.is_none() && active_count == 0 {
                     picked_idx = g
                         .iter()
                         .position(|e| e.status == UninstallStatus::Waiting);
                 }
+            }
 
-                if let Some(idx) = picked_idx {
-                    g[idx].status = UninstallStatus::Uninstalling;
-                    running.insert(idx);
-                    let mut entry_clone = g[idx].clone();
-                    let label = format!("Uninstalling {}...", entry_clone.app.display_name);
-                    control.publish(&g, label, false, None);
+            if let Some(idx) = picked_idx {
+                g[idx].status = UninstallStatus::Uninstalling;
+                running.insert(idx);
+                let mut entry_clone = g[idx].clone();
+                let label = format!("Uninstalling {}...", entry_clone.app.display_name);
+                control.publish(&g, label, false, None);
 
-                    let state_c = Arc::clone(&state);
-                    let running_c = Arc::clone(&running_indices);
-                    let settings_c = settings.clone();
-                    let control_c = Arc::clone(&control);
-                    let base_c = baseline_pids.clone();
+                let state_c = Arc::clone(&state);
+                let running_c = Arc::clone(&running_indices);
+                let control_c = Arc::clone(&control);
+                let base_c = baseline_pids.clone();
 
-                    let h = std::thread::spawn(move || {
-                        execute_single_entry(&mut entry_clone, &settings_c, &control_c, &base_c);
-                        if entry_clone.status == UninstallStatus::Failed
-                            && settings_c.retry_failed_once
-                            && !entry_clone.can_retry
-                            && !control_c.aborted.load(Ordering::Acquire)
-                        {
-                            entry_clone.can_retry = true;
-                            entry_clone.status = UninstallStatus::Uninstalling;
-                            execute_single_entry(&mut entry_clone, &settings_c, &control_c, &base_c);
-                        }
-                        if let (Ok(mut st), Ok(mut rn)) = (state_c.lock(), running_c.lock()) {
-                            st[idx] = entry_clone;
-                            rn.remove(&idx);
-                            control_c.publish(
-                                &st,
-                                format!("Updated: {}", st[idx].app.display_name),
-                                false,
-                                None,
-                            );
-                        }
-                    });
-                    handles.push(h);
-                    true
-                } else {
-                    false
-                }
+                let h = std::thread::spawn(move || {
+                    let s_now = control_c.live_settings();
+                    execute_single_entry(&mut entry_clone, &s_now, &control_c, &base_c);
+                    if entry_clone.status == UninstallStatus::Failed
+                        && entry_clone.is_quiet
+                        && s_now.retry_failed_once
+                        && !entry_clone.can_retry
+                        && !control_c.aborted.load(Ordering::Acquire)
+                    {
+                        entry_clone.can_retry = true;
+                        entry_clone.status = UninstallStatus::Uninstalling;
+                        execute_single_entry(&mut entry_clone, &s_now, &control_c, &base_c);
+                    }
+                    if let (Ok(mut st), Ok(mut rn)) = (state_c.lock(), running_c.lock()) {
+                        st[idx] = entry_clone;
+                        rn.remove(&idx);
+                        control_c.publish(
+                            &st,
+                            format!("Updated: {}", st[idx].app.display_name),
+                            false,
+                            None,
+                        );
+                    }
+                });
+                handles.push(h);
+                true
             } else {
                 false
             }
@@ -1623,12 +1761,14 @@ pub fn run_bulk_uninstall_task(
         let _ = h.join();
     }
 
-    run_shell_hooks(&settings.post_commands, settings.simulate);
-    if let Some(guard) = restore_guard {
-        if control.aborted.load(Ordering::Acquire) {
-            let _ = guard.cancel();
-        } else {
-            let _ = guard.commit();
+    if manage_restore_and_hooks {
+        run_shell_hooks(&settings.post_commands, settings.simulate);
+        if let Some(guard) = restore_guard {
+            if control.aborted.load(Ordering::Acquire) {
+                let _ = guard.cancel();
+            } else {
+                let _ = guard.commit();
+            }
         }
     }
 
@@ -1806,5 +1946,55 @@ mod tests {
 
         assert!(simple_delete_directory(&dir, false).unwrap() >= 3);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_protected_blocking_and_can_walk_away() {
+        let mut prot_app = make_dummy_app("prot", UninstallerType::Nsis, 1000, true);
+        prot_app.is_protected = true;
+        let quiet_entry = BulkUninstallEntry::from_app(
+            make_dummy_app("q1", UninstallerType::Nsis, 1000, true),
+            true,
+            true,
+        );
+        let prot_entry = BulkUninstallEntry::from_app(prot_app, true, true);
+        let entries = vec![prot_entry, quiet_entry];
+        let control = TaskControl::new(&entries);
+        assert!(control.snapshot().can_walk_away);
+
+        let mut settings = UninstallationSettings::default();
+        settings.simulate = true;
+        settings.disable_protection = false;
+        let out = run_bulk_uninstall_task_managed(entries, settings, Arc::clone(&control), false);
+        let prot_out = out.iter().find(|e| e.app.id == "prot").unwrap();
+        let q1_out = out.iter().find(|e| e.app.id == "q1").unwrap();
+        assert_eq!(prot_out.status, UninstallStatus::Protected);
+        assert_eq!(q1_out.status, UninstallStatus::Completed);
+        assert!(!control.snapshot().can_walk_away);
+    }
+
+    #[test]
+    fn test_force_run_now_and_can_walk_away_loud() {
+        let e1 = BulkUninstallEntry::from_app(
+            make_dummy_app("loud1", UninstallerType::Nsis, 500, false),
+            false,
+            false,
+        );
+        let e2 = BulkUninstallEntry::from_app(
+            make_dummy_app("quiet2", UninstallerType::SimpleDelete, 500, true),
+            true,
+            true,
+        );
+        let entries = vec![e1, e2];
+        let control = TaskControl::new(&entries);
+        assert!(!control.snapshot().can_walk_away);
+
+        control.request_force_run("quiet2");
+        let mut settings = UninstallationSettings::default();
+        settings.simulate = true;
+        settings.concurrency_enabled = false;
+        settings.intelligent_sorting = false;
+        let out = run_bulk_uninstall_task_managed(entries, settings, control, false);
+        assert!(out.iter().all(|e| e.status == UninstallStatus::Completed));
     }
 }

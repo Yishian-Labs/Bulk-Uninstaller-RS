@@ -18,6 +18,7 @@ use crate::win32::{
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn norm_path_str(p: &Path) -> String {
     p.to_string_lossy()
@@ -241,6 +242,14 @@ fn collect_all_shortcuts() -> Vec<ShortcutEntry> {
     out
 }
 
+#[derive(Debug, Clone)]
+pub struct JunkScanProgress {
+    pub completed: usize,
+    pub total: usize,
+    pub current_item: String,
+    pub sub_percent: u8,
+}
+
 pub struct JunkManager;
 
 impl JunkManager {
@@ -251,9 +260,29 @@ impl JunkManager {
         all_apps: &[AppEntry],
         startups: &[StartupEntryItem],
     ) -> Vec<JunkNode> {
+        Self::scan_for_apps_with_progress(targets, all_apps, startups, |_| {})
+    }
+
+    /// Same as `scan_for_apps`, reporting live dual progress for UI windows.
+    pub fn scan_for_apps_with_progress<F>(
+        targets: &[&AppEntry],
+        all_apps: &[AppEntry],
+        startups: &[StartupEntryItem],
+        on_progress: F,
+    ) -> Vec<JunkNode>
+    where
+        F: Fn(JunkScanProgress) + Sync,
+    {
         if targets.is_empty() {
             return Vec::new();
         }
+        let total = targets.len();
+        on_progress(JunkScanProgress {
+            completed: 0,
+            total,
+            current_item: targets[0].display_name.clone(),
+            sub_percent: 10,
+        });
 
         // Shared system-wide indexes built once
         let drive_roots = common_drive_roots();
@@ -349,6 +378,15 @@ impl JunkManager {
             r"SYSTEM\CurrentControlSet\Services\EventLog\Application",
             RegView::Key64,
         );
+
+        on_progress(JunkScanProgress {
+            completed: 0,
+            total,
+            current_item: targets[0].display_name.clone(),
+            sub_percent: 45,
+        });
+
+        let done_counter = AtomicUsize::new(0);
 
         let raw_nodes: Vec<JunkNode> = targets
             .par_iter()
@@ -939,6 +977,14 @@ impl JunkManager {
                         });
                     }
                 }
+
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                on_progress(JunkScanProgress {
+                    completed: done,
+                    total,
+                    current_item: app.display_name.clone(),
+                    sub_percent: 100,
+                });
 
                 nodes
             })

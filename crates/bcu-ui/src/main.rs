@@ -1,5 +1,6 @@
 //! Bulk-Uninstaller-RS — Native WinUI 3 (`windows-reactor`) Desktop Application.
 
+mod app_shell;
 mod dialogs;
 mod leftovers_page;
 mod menus;
@@ -8,9 +9,11 @@ mod sidebar;
 mod startup_page;
 mod state;
 mod table_view;
+mod uninstall_windows;
 mod wheel_hook;
 
-use bcu_core::{format_kb, AppSettings, ThemePreference, UninstallList};
+use app_shell::MainWindowInput;
+use bcu_core::{format_kb, AppSettings, ThemePreference};
 use dialogs::attach_active_dialog;
 use leftovers_page::build_leftovers_page;
 use menus::{build_command_bar, build_menu_bar};
@@ -26,29 +29,25 @@ use table_view::build_table_and_treemap;
 use windows_reactor::*;
 
 impl Component for BulkUninstallerApp {
-    type Input = ();
+    type Input = MainWindowInput;
     type Message = Message;
 
-    fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
+    fn create(input: &MainWindowInput, context: &ComponentContext<Self>) -> Self {
+        let bridge = &input.bridge;
         wheel_hook::install_ctrl_wheel_hook(context.sender());
-        let mut app = Self::new(true);
-        if let Some(bcul_arg) = std::env::args()
-            .skip(1)
-            .find(|a| a.to_ascii_lowercase().ends_with(".bcul"))
-        {
-            if let Ok(xml) = std::fs::read_to_string(&bcul_arg) {
-                if let Some(parsed) = UninstallList::from_bcul_xml(&xml) {
-                    app.advanced_list = parsed;
-                    app.advanced_mode = true;
-                    app.status_note = bcu_core::tr_fmt(
-                        app.lang(),
-                        "bcul.loaded_list",
-                        &[&bcul_arg],
-                    );
-                }
-            }
+        let mut app = bridge
+            .saved_app
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| Self::new(true));
+        app.shell_bridge = Some(Rc::clone(bridge));
+        if let Some(updated_uninst) = bridge.updated_uninst_settings.borrow_mut().take() {
+            app.apply_uninst_settings_from_progress(updated_uninst);
         }
-        app.trigger_scan(context);
+        if !app.initial_scan_started || bridge.refresh_on_reopen.replace(false) {
+            app.initial_scan_started = true;
+            app.trigger_scan(context);
+        }
         app
     }
 
@@ -56,7 +55,7 @@ impl Component for BulkUninstallerApp {
         self.handle_message(message, context);
     }
 
-    fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
+    fn view(&self, _input: &MainWindowInput, context: &mut ViewContext<Self>) -> View {
         let win_theme = match self.settings.theme {
             ThemePreference::System => WindowTheme::System,
             ThemePreference::Light => WindowTheme::Light,
@@ -325,7 +324,7 @@ fn main() {
         })
         .build_global();
 
-    if let Err(err) = App::run_component::<BulkUninstallerApp>(()) {
+    if let Err(err) = App::run_application::<app_shell::BcuShell>(()) {
         eprintln!("Failed to launch WinUI 3 shell: {err:?}");
         std::process::exit(1);
     }

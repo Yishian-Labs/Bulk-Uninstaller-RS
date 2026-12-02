@@ -3,7 +3,7 @@
 
 use crate::leftovers_page::confidence_badge_style;
 use crate::state::{ActiveDialog, BulkUninstallerApp, Message, SettingOp};
-use bcu_core::uninstaller::{RestorePointsMode, TargetMatchResult, UninstallStatus};
+use bcu_core::uninstaller::{RestorePointsMode, TargetMatchResult};
 use bcu_core::{
     format_clipboard_template, format_kb, tr_fmt, tr_key, ConfidenceLevel, ThemePreference,
     BCU_LANGUAGES,
@@ -648,426 +648,734 @@ pub fn attach_active_dialog(
 
             root.content_dialog(dialog)
         }
+        ActiveDialog::ProtectedWarning {
+            protected_names,
+            clean_apps,
+            ..
+        } => {
+            let list_txt = protected_names.join("\n• ");
+            let body = StackPanel::new().spacing(8.0).max_width(490.0).children((
+                TextBlock::new()
+                    .text(tr_key(lang, "wiz.prot.title"))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .text_wrapping(TextWrapping::Wrap),
+                ScrollViewer::new().max_height(220.0).content(
+                    TextBlock::new()
+                        .text(tr_fmt(lang, "wiz.prot.desc", &[&format!("• {list_txt}")]))
+                        .font_size(12.5)
+                        .text_wrapping(TextWrapping::Wrap),
+                ),
+            ));
+            let mut dialog = ContentDialog::new()
+                .is_open(true)
+                .title(tr_key(lang, "wiz.title"))
+                .close_button_text(tr_key(lang, "common.cancel"))
+                .content(body);
+            if !clean_apps.is_empty() {
+                dialog = dialog
+                    .primary_button_text(tr_key(lang, "wiz.prot.continue_excl"))
+                    .default_button(ContentDialogButton::Primary)
+                    .on_closed(context.callback(|res: ContentDialogResult| {
+                        if res == ContentDialogResult::Primary {
+                            Message::WizardProceedWithoutProtected
+                        } else {
+                            Message::CloseDialog
+                        }
+                    }));
+            } else {
+                dialog = dialog.on_closed(context.callback(|_| Message::CloseDialog));
+            }
+            root.content_dialog(dialog)
+        }
         ActiveDialog::UninstallWizard => {
             let wiz = &app.wizard;
-            let has_protected = wiz.entries.iter().any(|e| e.app.is_protected);
-            let total_kb: u64 = wiz.entries.iter().map(|e| e.app.estimated_size_kb).sum();
+            let step = wiz.step.min(4);
+            let included_entries: Vec<&bcu_core::uninstaller::BulkUninstallEntry> = wiz
+                .entries
+                .iter()
+                .filter(|(_, inc)| *inc)
+                .map(|(e, _)| e)
+                .collect();
 
-            let mut queue_rows: Vec<View> = Vec::new();
-            for (idx, entry) in wiz.entries.iter().enumerate() {
-                let kind_txt = if entry.force_delete_only {
-                    tr_key(lang, "utype.simpledelete").to_string()
-                } else {
-                    entry.app.uninstaller_kind.display_name_i18n(lang).to_string()
-                };
-                let subtitle = if entry.app.is_protected && !wiz.settings.disable_protection {
-                    format!("{kind_txt} • {}", tr_key(lang, "common.protected"))
-                } else if !entry.uninstall_possible {
-                    format!("{kind_txt} • {}", tr_key(lang, "legend.invalid"))
-                } else {
-                    format!("{kind_txt} • {}", format_kb(entry.app.estimated_size_kb))
-                };
-
-                let quiet_ctrl: View = if entry.quiet_possible {
-                    CheckBox::new()
-                        .grid_column(1)
-                        .content(tr_key(lang, "wiz.quiet"))
-                        .is_checked(entry.is_quiet)
-                        .on_is_checked_changed(context.callback(move |v: Option<bool>| {
-                            Message::WizardToggleEntryQuiet(idx, v.unwrap_or(false))
-                        }))
+            let page_body: View = match step {
+                0 => {
+                    // 1/5 Related apps
+                    let rel_rows: Vec<View> = wiz
+                        .related_candidates
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, (rel, checked))| {
+                            CheckBox::new()
+                                .content(format!(
+                                    "{} ({})",
+                                    rel.display_name,
+                                    rel.uninstaller_kind.display_name_i18n(lang)
+                                ))
+                                .is_checked(*checked)
+                                .on_is_checked_changed(context.callback(move |v: Option<bool>| {
+                                    Message::WizardToggleRelated(idx, v.unwrap_or(false))
+                                }))
+                                .into()
+                        })
+                        .collect();
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .children((
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p1.h"))
+                                .font_size(15.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p1.desc"))
+                                .font_size(12.0)
+                                .foreground(Color::argb(200, 210, 210, 210))
+                                .text_wrapping(TextWrapping::Wrap),
+                            ScrollViewer::new()
+                                .max_height(300.0)
+                                .content(StackPanel::new().spacing(4.0).children(rel_rows)),
+                        ))
                         .into()
-                } else {
-                    TextBlock::new()
-                        .grid_column(1)
-                        .text(tr_key(lang, "wiz.loud_only"))
-                        .font_size(12.0)
-                        .foreground(Color::argb(170, 200, 200, 200))
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .into()
-                };
-
-                queue_rows.push(
-                    Border::new()
-                        .padding(Thickness::xy(8.0, 6.0))
-                        .corner_radius(CornerRadius::uniform(4.0))
-                        .background(Color::argb(18, 255, 255, 255))
-                        .content(
-                            Grid::new()
-                                .columns([GridLength::STAR, GridLength::Auto])
-                                .column_spacing(8.0)
-                                .children((
-                                    StackPanel::new().grid_column(0).children((
+                }
+                1 => {
+                    // 2/5 Confirmation table + reorder + Intelligent sort
+                    let total_rows = wiz.entries.len();
+                    let mut rows: Vec<View> = vec![
+                        Border::new()
+                            .padding(Thickness::xy(8.0, 5.0))
+                            .background(Color::argb(26, 255, 255, 255))
+                            .content(
+                                Grid::new()
+                                    .columns([
+                                        GridLength::STAR,
+                                        GridLength::Pixel(64.0),
+                                        GridLength::Pixel(64.0),
+                                        GridLength::Pixel(110.0),
+                                        GridLength::Pixel(54.0),
+                                    ])
+                                    .column_spacing(6.0)
+                                    .children((
                                         TextBlock::new()
-                                            .text(&entry.app.display_name)
+                                            .grid_column(0)
+                                            .text(tr_key(lang, "wiz.p2.col_name"))
+                                            .font_size(11.5)
                                             .font_weight(FontWeight::SEMI_BOLD),
                                         TextBlock::new()
-                                            .text(subtitle)
-                                            .font_size(12.0)
-                                            .foreground(Color::argb(180, 210, 210, 210)),
+                                            .grid_column(1)
+                                            .text(tr_key(lang, "wiz.p2.col_uninst"))
+                                            .font_size(11.5)
+                                            .font_weight(FontWeight::SEMI_BOLD),
+                                        TextBlock::new()
+                                            .grid_column(2)
+                                            .text(tr_key(lang, "wiz.p2.col_quiet"))
+                                            .font_size(11.5)
+                                            .font_weight(FontWeight::SEMI_BOLD),
+                                        TextBlock::new()
+                                            .grid_column(3)
+                                            .text(tr_key(lang, "wiz.p2.col_loc"))
+                                            .font_size(11.5)
+                                            .font_weight(FontWeight::SEMI_BOLD),
+                                        TextBlock::new().grid_column(4).text(""),
                                     )),
-                                    quiet_ctrl,
+                            )
+                            .into(),
+                    ];
+
+                    for (idx, (entry, included)) in wiz.entries.iter().enumerate() {
+                        let loc_txt = entry
+                            .app
+                            .install_location
+                            .as_ref()
+                            .or(entry.app.uninstaller_location.as_ref())
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        let quiet_cell: View = if entry.quiet_possible {
+                            CheckBox::new()
+                                .grid_column(2)
+                                .min_width(24.0)
+                                .is_checked(entry.is_quiet)
+                                .on_is_checked_changed(context.callback(move |v: Option<bool>| {
+                                    Message::WizardToggleEntryQuiet(idx, v.unwrap_or(false))
+                                }))
+                                .into()
+                        } else {
+                            TextBlock::new()
+                                .grid_column(2)
+                                .text("—")
+                                .font_size(12.0)
+                                .foreground(Color::argb(140, 200, 200, 200))
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .into()
+                        };
+                        rows.push(
+                            Border::new()
+                                .padding(Thickness::xy(8.0, 4.0))
+                                .border_brush(ThemeBrush::CardStroke)
+                                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                                .content(
+                                    Grid::new()
+                                        .columns([
+                                            GridLength::STAR,
+                                            GridLength::Pixel(64.0),
+                                            GridLength::Pixel(64.0),
+                                            GridLength::Pixel(110.0),
+                                            GridLength::Pixel(54.0),
+                                        ])
+                                        .column_spacing(6.0)
+                                        .children((
+                                            TextBlock::new()
+                                                .grid_column(0)
+                                                .text(&entry.app.display_name)
+                                                .font_size(12.0)
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .tooltip(&entry.app.display_name),
+                                            CheckBox::new()
+                                                .grid_column(1)
+                                                .min_width(24.0)
+                                                .is_checked(*included)
+                                                .on_is_checked_changed(context.callback(
+                                                    move |v: Option<bool>| {
+                                                        Message::WizardToggleEntryIncluded(
+                                                            idx,
+                                                            v.unwrap_or(false),
+                                                        )
+                                                    },
+                                                )),
+                                            quiet_cell,
+                                            TextBlock::new()
+                                                .grid_column(3)
+                                                .text(&loc_txt)
+                                                .font_size(11.5)
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .tooltip(loc_txt),
+                                            StackPanel::new()
+                                                .grid_column(4)
+                                                .orientation(Orientation::Horizontal)
+                                                .spacing(2.0)
+                                                .children((
+                                                    Button::new()
+                                                        .padding(Thickness::xy(5.0, 2.0))
+                                                        .is_enabled(idx > 0)
+                                                        .content(TextBlock::new().text("↑").font_size(11.0))
+                                                        .on_click(context.message(
+                                                            Message::WizardMoveEntry(idx, -1),
+                                                        )),
+                                                    Button::new()
+                                                        .padding(Thickness::xy(5.0, 2.0))
+                                                        .is_enabled(idx + 1 < total_rows)
+                                                        .content(TextBlock::new().text("↓").font_size(11.0))
+                                                        .on_click(context.message(
+                                                            Message::WizardMoveEntry(idx, 1),
+                                                        )),
+                                                )),
+                                        )),
+                                )
+                                .into(),
+                        );
+                    }
+
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .children((
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p2.h"))
+                                .font_size(15.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p2.desc"))
+                                .font_size(12.0)
+                                .foreground(Color::argb(200, 210, 210, 210))
+                                .text_wrapping(TextWrapping::Wrap),
+                            Border::new()
+                                .border_brush(ThemeBrush::CardStroke)
+                                .border_thickness(Thickness::uniform(1.0))
+                                .corner_radius(CornerRadius::uniform(5.0))
+                                .content(
+                                    ScrollViewer::new()
+                                        .max_height(250.0)
+                                        .content(StackPanel::new().children(rows)),
+                                ),
+                            Button::new()
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .content(tr_key(lang, "wiz.p2.smart_sort"))
+                                .on_click(context.message(Message::WizardSmartSortNow)),
+                        ))
+                        .into()
+                }
+                2 => {
+                    // 3/5 Running / Locking Processes (auto-refreshed + Terminate / Terminate All)
+                    let mut proc_rows: Vec<View> = Vec::new();
+                    for p in &wiz.running_processes {
+                        let path_txt = p
+                            .exe_path
+                            .as_ref()
+                            .map(|x| x.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        proc_rows.push(
+                            Border::new()
+                                .padding(Thickness::xy(8.0, 5.0))
+                                .border_brush(ThemeBrush::CardStroke)
+                                .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                                .content(
+                                    Grid::new()
+                                        .columns([
+                                            GridLength::Pixel(130.0),
+                                            GridLength::Pixel(56.0),
+                                            GridLength::STAR,
+                                            GridLength::Auto,
+                                        ])
+                                        .column_spacing(6.0)
+                                        .children((
+                                            TextBlock::new()
+                                                .grid_column(0)
+                                                .text(&p.exe_name)
+                                                .font_weight(FontWeight::SEMI_BOLD)
+                                                .font_size(12.0)
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                            TextBlock::new()
+                                                .grid_column(1)
+                                                .text(format!("{}", p.pid))
+                                                .font_size(12.0)
+                                                .vertical_alignment(VerticalAlignment::Center),
+                                            TextBlock::new()
+                                                .grid_column(2)
+                                                .text(&path_txt)
+                                                .font_size(11.5)
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .vertical_alignment(VerticalAlignment::Center)
+                                                .tooltip(path_txt),
+                                            Button::new()
+                                                .grid_column(3)
+                                                .padding(Thickness::xy(8.0, 3.0))
+                                                .content(tr_key(lang, "wiz.p3.terminate"))
+                                                .on_click(context.message(
+                                                    Message::WizardTerminateSingleProcess(p.pid),
+                                                )),
+                                        )),
+                                )
+                                .into(),
+                        );
+                    }
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .children((
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p3.h"))
+                                .font_size(15.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p3.desc"))
+                                .font_size(12.0)
+                                .foreground(Color::argb(200, 210, 210, 210))
+                                .text_wrapping(TextWrapping::Wrap),
+                            Border::new()
+                                .border_brush(ThemeBrush::CardStroke)
+                                .border_thickness(Thickness::uniform(1.0))
+                                .corner_radius(CornerRadius::uniform(5.0))
+                                .content(
+                                    ScrollViewer::new()
+                                        .max_height(240.0)
+                                        .content(StackPanel::new().children(proc_rows)),
+                                ),
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .horizontal_alignment(HorizontalAlignment::Right)
+                                .spacing(8.0)
+                                .children((
+                                    Button::new()
+                                        .content(tr_key(lang, "wiz.recheck"))
+                                        .on_click(context.message(
+                                            Message::WizardRefreshRunningProcesses,
+                                        )),
+                                    Button::new()
+                                        .style(ButtonStyle::Accent)
+                                        .is_enabled(!wiz.running_processes.is_empty())
+                                        .content(tr_key(lang, "wiz.p3.terminate_all"))
+                                        .on_click(context.message(
+                                            Message::WizardKillRunningProcesses,
+                                        )),
                                 )),
-                        )
-                        .into(),
-                );
-            }
-
-            let mut sections: Vec<View> = vec![
-                TextBlock::new()
-                    .text(tr_fmt(
-                        lang,
-                        "wiz.queued",
-                        &[&wiz.entries.len().to_string(), &format_kb(total_kb)],
-                    ))
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .into(),
-                ScrollViewer::new()
-                    .max_height(210.0)
-                    .content(StackPanel::new().spacing(4.0).children(queue_rows))
-                    .into(),
-            ];
-
-            if !wiz.related_candidates.is_empty() {
-                let rel_checks: Vec<View> = wiz
-                    .related_candidates
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, (rel, checked))| {
-                        CheckBox::new()
-                            .content(format!(
-                                "{} ({})",
-                                rel.display_name,
-                                rel.uninstaller_kind.display_name_i18n(lang)
-                            ))
-                            .is_checked(*checked)
-                            .on_is_checked_changed(context.callback(move |v: Option<bool>| {
-                                Message::WizardToggleRelated(idx, v.unwrap_or(false))
-                            }))
+                        ))
+                        .into()
+                }
+                3 => {
+                    // 4/5 Full 3-Group Uninstallation Settings
+                    let ws = &wiz.settings;
+                    let group_card = |title_key: &str, inner: View| -> View {
+                        Border::new()
+                            .padding(Thickness::uniform(10.0))
+                            .corner_radius(CornerRadius::uniform(6.0))
+                            .background(Color::argb(18, 255, 255, 255))
+                            .border_brush(ThemeBrush::CardStroke)
+                            .border_thickness(Thickness::uniform(1.0))
+                            .content(
+                                StackPanel::new().spacing(4.0).children((
+                                    TextBlock::new()
+                                        .text(tr_key(lang, title_key))
+                                        .font_weight(FontWeight::SEMI_BOLD)
+                                        .font_size(12.5),
+                                    inner,
+                                )),
+                            )
                             .into()
-                    })
-                    .collect();
-                sections.push(
-                    Border::new()
-                        .padding(Thickness::uniform(8.0))
-                        .corner_radius(CornerRadius::uniform(4.0))
-                        .background(Color::argb(30, 59, 130, 246))
-                        .content(
-                            StackPanel::new().spacing(4.0).children((
-                                TextBlock::new()
-                                    .text(tr_key(lang, "wiz.related"))
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .font_size(12.0),
-                                StackPanel::new().spacing(2.0).children(rel_checks),
-                            )),
-                        )
-                        .into(),
-                );
-            }
+                    };
 
-            if !wiz.running_processes.is_empty() {
-                let proc_list: String = wiz
-                    .running_processes
-                    .iter()
-                    .map(|p| format!("{} ({})", p.exe_name, p.pid))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                sections.push(
-                    Border::new()
-                        .padding(Thickness::uniform(8.0))
-                        .corner_radius(CornerRadius::uniform(4.0))
-                        .background(Color::argb(40, 234, 179, 8))
-                        .content(
-                            StackPanel::new().spacing(6.0).children((
-                                TextBlock::new()
-                                    .text(tr_fmt(lang, "wiz.running", &[&proc_list]))
-                                    .font_size(12.0)
-                                    .text_wrapping(TextWrapping::Wrap),
+                    let grp_general = group_card(
+                        "wiz.p4.grp_gen",
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .children((
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.shutdown"))
+                                    .is_checked(ws.prevent_shutdown)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardTogglePreventShutdown(v.unwrap_or(true))
+                                    })),
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.restore"))
+                                    .is_checked(ws.restore_points_mode == RestorePointsMode::Always)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleRestorePoint(v.unwrap_or(false))
+                                    })),
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.sort"))
+                                    .is_checked(ws.intelligent_sorting)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleIntelligentSort(v.unwrap_or(true))
+                                    })),
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.disable_prot"))
+                                    .is_checked(ws.disable_protection)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleDisableProtection(v.unwrap_or(false))
+                                    })),
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.simulate"))
+                                    .is_checked(ws.simulate)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleSimulate(v.unwrap_or(false))
+                                    })),
+                            ))
+                            .into(),
+                    );
+
+                    let grp_quiet = group_card(
+                        "wiz.p4.grp_quiet",
+                        StackPanel::new()
+                            .spacing(2.0)
+                            .children((
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.autokill"))
+                                    .is_checked(ws.auto_kill_stuck_quiet)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleAutoKillStuck(v.unwrap_or(true))
+                                    })),
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.retry"))
+                                    .is_checked(ws.retry_failed_once)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleRetryFailed(v.unwrap_or(true))
+                                    })),
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.generate"))
+                                    .is_checked(ws.quiet_automatization)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleGenerateQuiet(v.unwrap_or(true))
+                                    })),
+                                Border::new()
+                                    .padding(Thickness::new(20.0, 0.0, 0.0, 0.0))
+                                    .content(
+                                        CheckBox::new()
+                                            .content(tr_key(lang, "wiz.p4.gen_stuck"))
+                                            .is_enabled(ws.quiet_automatization)
+                                            .is_checked(ws.quiet_automatization_kill_stuck)
+                                            .on_is_checked_changed(context.callback(
+                                                |v: Option<bool>| {
+                                                    Message::WizardToggleGenStuckKill(
+                                                        v.unwrap_or(true),
+                                                    )
+                                                },
+                                            )),
+                                    ),
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.daemon"))
+                                    .is_checked(ws.use_quiet_daemon)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleDaemon(v.unwrap_or(false))
+                                    })),
+                            ))
+                            .into(),
+                    );
+
+                    let grp_conc = group_card(
+                        "wiz.p4.grp_conc",
+                        StackPanel::new()
+                            .spacing(4.0)
+                            .children((
+                                CheckBox::new()
+                                    .content(tr_key(lang, "wiz.p4.conc"))
+                                    .is_checked(ws.concurrency_enabled)
+                                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                                        Message::WizardToggleConcurrent(v.unwrap_or(true))
+                                    })),
                                 StackPanel::new()
                                     .orientation(Orientation::Horizontal)
                                     .spacing(8.0)
                                     .children((
+                                        TextBlock::new()
+                                            .text(tr_key(lang, "wiz.p4.max_conc"))
+                                            .vertical_alignment(VerticalAlignment::Center),
                                         Button::new()
-                                            .content(tr_key(lang, "wiz.kill_procs"))
+                                            .padding(Thickness::xy(8.0, 2.0))
+                                            .is_enabled(ws.concurrency_enabled)
+                                            .content("-")
                                             .on_click(context.message(
-                                                Message::WizardKillRunningProcesses,
+                                                Message::WizardChangeMaxConcurrent(-1),
                                             )),
+                                        TextBlock::new()
+                                            .text(format!("{}", ws.max_concurrent))
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .vertical_alignment(VerticalAlignment::Center),
                                         Button::new()
-                                            .content(tr_key(lang, "wiz.recheck"))
+                                            .padding(Thickness::xy(8.0, 2.0))
+                                            .is_enabled(ws.concurrency_enabled)
+                                            .content("+")
                                             .on_click(context.message(
-                                                Message::WizardRefreshRunningProcesses,
+                                                Message::WizardChangeMaxConcurrent(1),
                                             )),
                                     )),
-                            )),
+                                Border::new()
+                                    .padding(Thickness::new(20.0, 0.0, 0.0, 0.0))
+                                    .content(
+                                        CheckBox::new()
+                                            .content(tr_key(lang, "wiz.p4.one_loud"))
+                                            .is_enabled(ws.concurrency_enabled)
+                                            .is_checked(ws.one_loud_limit)
+                                            .on_is_checked_changed(context.callback(
+                                                |v: Option<bool>| {
+                                                    Message::WizardToggleOneLoud(v.unwrap_or(true))
+                                                },
+                                            )),
+                                    ),
+                            ))
+                            .into(),
+                    );
+
+                    StackPanel::new()
+                        .spacing(8.0)
+                        .children((
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p4.h"))
+                                .font_size(15.0)
+                                .font_weight(FontWeight::SEMI_BOLD),
+                            ScrollViewer::new().max_height(330.0).content(
+                                StackPanel::new().spacing(8.0).children((
+                                    grp_general,
+                                    grp_quiet,
+                                    grp_conc,
+                                )),
+                            ),
+                        ))
+                        .into()
+                }
+                _ => {
+                    // 5/5 Final Summary + BEGIN UNINSTALLATION
+                    let app_count = included_entries.len();
+                    let quiet_count = included_entries.iter().filter(|e| e.is_quiet).count();
+                    let loud_count = app_count.saturating_sub(quiet_count);
+                    let total_kb: u64 = included_entries
+                        .iter()
+                        .map(|e| e.app.estimated_size_kb)
+                        .sum();
+                    let rp_val = match wiz.settings.restore_points_mode {
+                        RestorePointsMode::Always => tr_key(lang, "common.yes"),
+                        RestorePointsMode::Ask => tr_key(lang, "common.ask"),
+                        RestorePointsMode::Never => tr_key(lang, "common.no"),
+                    };
+                    let silent_val = if quiet_count == 0 {
+                        tr_key(lang, "common.no").to_string()
+                    } else if quiet_count == app_count {
+                        tr_key(lang, "common.yes").to_string()
+                    } else {
+                        tr_fmt(
+                            lang,
+                            "wiz.p5.sum_some_silent",
+                            &[&quiet_count.to_string(), &app_count.to_string()],
                         )
-                        .into(),
-                );
-            }
+                    };
+                    let conc_val = if wiz.settings.concurrency_enabled {
+                        tr_fmt(
+                            lang,
+                            "wiz.p5.sum_conc",
+                            &[&wiz.settings.max_concurrent.to_string()],
+                        )
+                    } else {
+                        tr_key(lang, "common.no").to_string()
+                    };
+                    let other_val = if wiz.settings.simulate {
+                        tr_key(lang, "wiz.p5.sum_sim_only").to_string()
+                    } else if wiz.settings.disable_protection {
+                        tr_key(lang, "wiz.p4.disable_prot").to_string()
+                    } else {
+                        "—".to_string()
+                    };
+                    let proc_val = if wiz.running_processes.is_empty() {
+                        tr_key(lang, "common.no").to_string()
+                    } else {
+                        format!(
+                            "{} ({})",
+                            tr_key(lang, "common.yes"),
+                            wiz.running_processes.len()
+                        )
+                    };
 
-            let mut opts: Vec<View> = vec![
-                CheckBox::new()
-                    .content(tr_key(lang, "wiz.opt_sort"))
-                    .is_checked(wiz.settings.intelligent_sorting)
-                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
-                        Message::WizardToggleIntelligentSort(v.unwrap_or(true))
-                    }))
-                    .into(),
-                CheckBox::new()
-                    .content(tr_key(lang, "wiz.opt_conc"))
-                    .is_checked(wiz.settings.concurrency_enabled)
-                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
-                        Message::WizardToggleConcurrent(v.unwrap_or(true))
-                    }))
-                    .into(),
-                CheckBox::new()
-                    .content(tr_key(lang, "wiz.opt_restore"))
-                    .is_checked(wiz.settings.restore_points_mode == RestorePointsMode::Always)
-                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
-                        Message::WizardToggleRestorePoint(v.unwrap_or(false))
-                    }))
-                    .into(),
-                CheckBox::new()
-                    .content(tr_key(lang, "wiz.opt_sim"))
-                    .is_checked(wiz.settings.simulate)
-                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
-                        Message::WizardToggleSimulate(v.unwrap_or(false))
-                    }))
-                    .into(),
-            ];
-            if has_protected {
-                opts.push(
-                    CheckBox::new()
-                        .content(tr_key(lang, "wiz.opt_prot"))
-                        .is_checked(wiz.settings.disable_protection)
-                        .on_is_checked_changed(context.callback(|v: Option<bool>| {
-                            Message::WizardToggleDisableProtection(v.unwrap_or(false))
-                        }))
-                        .into(),
-                );
-            }
-            sections.push(StackPanel::new().spacing(2.0).children(opts).into());
+                    let sum_rows = [
+                        (
+                            tr_key(lang, "wiz.p5.apps"),
+                            tr_fmt(
+                                lang,
+                                "wiz.p5.sum_apps",
+                                &[
+                                    &app_count.to_string(),
+                                    &quiet_count.to_string(),
+                                    &loud_count.to_string(),
+                                ],
+                            ),
+                        ),
+                        (tr_key(lang, "wiz.p5.size"), format_kb(total_kb)),
+                        (tr_key(lang, "wiz.p5.procs"), proc_val),
+                        (tr_key(lang, "wiz.p5.restore"), rp_val.to_string()),
+                        (tr_key(lang, "wiz.p5.silent"), silent_val),
+                        (tr_key(lang, "wiz.p5.conc"), conc_val),
+                        (tr_key(lang, "wiz.p5.other"), other_val),
+                    ];
 
-            let primary_lbl = if wiz.settings.simulate {
-                tr_key(lang, "wiz.simulate")
-            } else {
-                tr_key(lang, "wiz.begin")
+                    let mut cards: Vec<View> = Vec::new();
+                    for (k, v) in sum_rows {
+                        cards.push(
+                            Grid::new()
+                                .columns([GridLength::STAR, GridLength::Auto])
+                                .column_spacing(12.0)
+                                .children((
+                                    TextBlock::new()
+                                        .grid_column(0)
+                                        .text(k)
+                                        .font_size(12.5)
+                                        .text_wrapping(TextWrapping::Wrap),
+                                    TextBlock::new()
+                                        .grid_column(1)
+                                        .text(v)
+                                        .font_size(12.5)
+                                        .font_weight(FontWeight::SEMI_BOLD),
+                                ))
+                                .into(),
+                        );
+                    }
+
+                    let begin_lbl = if wiz.settings.simulate {
+                        tr_key(lang, "wiz.simulate")
+                    } else {
+                        tr_key(lang, "wiz.p5.begin_big")
+                    };
+
+                    StackPanel::new()
+                        .spacing(12.0)
+                        .children((
+                            TextBlock::new()
+                                .text(tr_key(lang, "wiz.p5.h"))
+                                .font_size(14.0)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            Border::new()
+                                .padding(Thickness::uniform(12.0))
+                                .corner_radius(CornerRadius::uniform(6.0))
+                                .background(Color::argb(18, 255, 255, 255))
+                                .border_brush(ThemeBrush::CardStroke)
+                                .border_thickness(Thickness::uniform(1.0))
+                                .content(StackPanel::new().spacing(8.0).children(cards)),
+                            Button::new()
+                                .style(ButtonStyle::Accent)
+                                .horizontal_alignment(HorizontalAlignment::Stretch)
+                                .padding(Thickness::xy(14.0, 10.0))
+                                .is_enabled(app_count > 0)
+                                .content(
+                                    TextBlock::new()
+                                        .text(begin_lbl)
+                                        .font_weight(FontWeight::SEMI_BOLD),
+                                )
+                                .on_click(context.message(Message::StartBulkUninstall)),
+                        ))
+                        .into()
+                }
             };
+
+            let can_back = match step {
+                0 => false,
+                1 => !wiz.related_candidates.is_empty(),
+                _ => true,
+            };
+            let can_next = match step {
+                1 => !included_entries.is_empty(),
+                _ => true,
+            };
+            let next_btn: View = if step < 4 {
+                Button::new()
+                    .style(ButtonStyle::Accent)
+                    .is_enabled(can_next)
+                    .content(tr_key(lang, "common.continue"))
+                    .on_click(context.message(Message::WizardNextStep))
+                    .into()
+            } else {
+                Border::new().width(1.0).into()
+            };
+
+            let footer_bar = Grid::new()
+                .columns([
+                    GridLength::Auto,
+                    GridLength::STAR,
+                    GridLength::Auto,
+                    GridLength::Auto,
+                ])
+                .column_spacing(8.0)
+                .children((
+                    Button::new()
+                        .grid_column(0)
+                        .content(tr_key(lang, "common.cancel"))
+                        .on_click(context.message(Message::CloseDialog)),
+                    TextBlock::new()
+                        .grid_column(1)
+                        .text(format!("{} / 5", step + 1))
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    Button::new()
+                        .grid_column(2)
+                        .is_enabled(can_back)
+                        .content(tr_key(lang, "common.back"))
+                        .on_click(context.message(Message::WizardPrevStep)),
+                    Border::new().grid_column(3).content(next_btn),
+                ));
 
             let dialog = ContentDialog::new()
                 .is_open(true)
                 .title(tr_key(lang, "wiz.title"))
-                .primary_button_text(primary_lbl)
-                .close_button_text(tr_key(lang, "common.cancel"))
-                .default_button(ContentDialogButton::Primary)
                 .content(
-                    ScrollViewer::new()
-                        .max_height(500.0)
-                        .max_width(492.0)
-                        .content(StackPanel::new().spacing(8.0).children(sections)),
+                    Grid::new()
+                        .min_width(492.0)
+                        .max_width(512.0)
+                        .row_spacing(12.0)
+                        .rows([GridLength::STAR, GridLength::Auto])
+                        .children((
+                            Border::new().grid_row(0).content(page_body),
+                            Border::new().grid_row(1).content(footer_bar),
+                        )),
                 )
-                .on_closed(context.callback(|res: ContentDialogResult| {
-                    if res == ContentDialogResult::Primary {
-                        Message::StartBulkUninstall
-                    } else {
-                        Message::CloseDialog
-                    }
-                }));
-
-            root.content_dialog(dialog)
-        }
-        ActiveDialog::UninstallProgress => {
-            let snap = &app.progress_snapshot;
-            let max_val = snap.total_count.max(1) as f64;
-            let done_val = snap.done_count as f64;
-
-            let rows: Vec<View> = snap
-                .entries
-                .iter()
-                .map(|item| {
-                    let pill_bg = match item.status {
-                        UninstallStatus::Completed => Color::argb(60, 46, 160, 67),
-                        UninstallStatus::Failed | UninstallStatus::Protected => {
-                            Color::argb(65, 220, 38, 38)
-                        }
-                        UninstallStatus::Skipped => Color::argb(55, 234, 179, 8),
-                        UninstallStatus::Uninstalling => Color::argb(60, 31, 111, 235),
-                        UninstallStatus::Waiting | UninstallStatus::Paused => {
-                            Color::argb(30, 148, 163, 184)
-                        }
-                    };
-                    let mode_tag = if item.is_quiet {
-                        tr_key(lang, "wiz.quiet")
-                    } else {
-                        tr_key(lang, "wiz.loud_only")
-                    };
-                    let detail = item
-                        .error_message
-                        .as_deref()
-                        .map(|m| format!("{} • {mode_tag} — {m}", item.kind_label))
-                        .unwrap_or_else(|| format!("{} • {mode_tag}", item.kind_label));
-
-                    let mut actions_col: Vec<View> = vec![
-                        Border::new()
-                            .padding(Thickness::xy(8.0, 2.0))
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(pill_bg)
-                            .vertical_alignment(VerticalAlignment::Center)
-                            .content(
-                                TextBlock::new()
-                                    .text(item.status.label_i18n(lang))
-                                    .font_size(12.0),
-                            )
-                            .into(),
-                    ];
-                    if item.status == UninstallStatus::Uninstalling {
-                        actions_col.push(
-                            Button::new()
-                                .content(tr_key(lang, "prog.skip"))
-                                .on_click(context.message(Message::SkipUninstallItem(
-                                    item.id.clone(),
-                                )))
-                                .into(),
-                        );
-                        actions_col.push(
-                            Button::new()
-                                .content(tr_key(lang, "prog.kill"))
-                                .on_click(context.message(Message::TerminateUninstallItem(
-                                    item.id.clone(),
-                                )))
-                                .into(),
-                        );
-                    }
-
-                    Border::new()
-                        .padding(Thickness::xy(8.0, 6.0))
-                        .corner_radius(CornerRadius::uniform(4.0))
-                        .background(Color::argb(18, 255, 255, 255))
-                        .content(
-                            Grid::new()
-                                .columns([GridLength::STAR, GridLength::Auto])
-                                .column_spacing(8.0)
-                                .children((
-                                    StackPanel::new().grid_column(0).children((
-                                        TextBlock::new()
-                                            .text(&item.display_name)
-                                            .font_weight(FontWeight::SEMI_BOLD),
-                                        TextBlock::new()
-                                            .text(detail)
-                                            .font_size(12.0)
-                                            .foreground(Color::argb(185, 210, 210, 210))
-                                            .text_wrapping(TextWrapping::Wrap),
-                                    )),
-                                    StackPanel::new()
-                                        .grid_column(1)
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(6.0)
-                                        .children(actions_col),
-                                )),
-                        )
-                        .into()
-                })
-                .collect();
-
-            let mut ctrl_bar: Vec<View> = Vec::new();
-            if !snap.finished {
-                ctrl_bar.push(
-                    Button::new()
-                        .content(tr_key(
-                            lang,
-                            if snap.paused { "prog.resume" } else { "prog.pause" },
-                        ))
-                        .on_click(context.message(Message::TogglePauseUninstall))
-                        .into(),
-                );
-                ctrl_bar.push(
-                    Button::new()
-                        .content(tr_key(lang, "prog.abort"))
-                        .on_click(context.message(Message::AbortUninstall))
-                        .into(),
-                );
-                ctrl_bar.push(
-                    CheckBox::new()
-                        .content(tr_key(lang, "prog.sleep"))
-                        .is_checked(app.sleep_when_finished)
-                        .on_is_checked_changed(context.callback(|v: Option<bool>| {
-                            Message::ToggleSleepWhenFinished(v.unwrap_or(false))
-                        }))
-                        .into(),
-                );
-            } else if snap.failed_count > 0 {
-                ctrl_bar.push(
-                    Button::new()
-                        .content(tr_fmt(
-                            lang,
-                            "prog.retry_loud",
-                            &[&snap.failed_count.to_string()],
-                        ))
-                        .on_click(context.message(Message::RetryFailedAsLoud))
-                        .into(),
-                );
-            }
-
-            let mut panel_children: Vec<View> = vec![
-                TextBlock::new()
-                    .text(&snap.status_line)
-                    .font_weight(FontWeight::SEMI_BOLD)
-                    .into(),
-                ProgressBar::new()
-                    .minimum(0.0)
-                    .maximum(max_val)
-                    .value(done_val)
-                    .into(),
-            ];
-            if let Some(rp) = snap.restore_point_status.as_ref() {
-                panel_children.push(
-                    TextBlock::new()
-                        .text(rp)
-                        .font_size(12.0)
-                        .foreground(Color::argb(180, 200, 200, 200))
-                        .into(),
-                );
-            }
-            if !ctrl_bar.is_empty() {
-                panel_children.push(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8.0)
-                        .children(ctrl_bar)
-                        .into(),
-                );
-            }
-            panel_children.push(
-                ScrollViewer::new()
-                    .max_height(320.0)
-                    .content(StackPanel::new().spacing(4.0).children(rows))
-                    .into(),
-            );
-
-            let title = if app.last_run_was_simulated {
-                tr_key(lang, "prog.title_sim")
-            } else {
-                tr_key(lang, "prog.title")
-            };
-
-            let mut dialog = ContentDialog::new()
-                .is_open(true)
-                .title(title)
-                .content(
-                    StackPanel::new()
-                        .max_width(492.0)
-                        .spacing(8.0)
-                        .children(panel_children),
-                );
-            if snap.finished {
-                dialog = dialog
-                    .primary_button_text(tr_key(lang, "prog.close_refresh"))
-                    .default_button(ContentDialogButton::Primary)
-                    .on_closed(context.callback(|_| Message::CloseProgressDialog));
-            } else {
-                dialog = dialog
-                    .close_button_text(tr_key(lang, "prog.hide"))
-                    .on_closed(context.callback(|_| Message::CloseDialog));
-            }
+                .on_closed(context.callback(|_| Message::CloseDialog));
 
             root.content_dialog(dialog)
         }

@@ -8,5 +8,8 @@ pub mod scanners;
 pub use confidence::{
     generate_confidence, match_string_to_product_name, ConfidencePart, ConfidenceScore,
 };
-pub use containers::{delete_junk_nodes, export_junk_reg_backup, JunkCleanupReport, JunkKind, JunkNode};
-pub use scanners::JunkManager;
+pub use containers::{
+    delete_junk_nodes, delete_junk_nodes_with_progress, export_junk_reg_backup, JunkCleanupReport,
+    JunkKind, JunkNode,
+};
+pub use scanners::{JunkManager, JunkScanProgress};
