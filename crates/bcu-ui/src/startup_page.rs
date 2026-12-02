@@ -11,18 +11,7 @@ pub fn build_startup_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
-    let q = app.startup_search.trim().to_ascii_lowercase();
-    let base: Vec<&StartupEntryItem> = app
-        .startups
-        .iter()
-        .filter(|item| item.kind != StartupKind::WindowsService)
-        .collect();
-    let filtered: Vec<StartupEntryItem> = base
-        .iter()
-        .copied()
-        .filter(|item| app.startup_kind_filter.matches(item.kind) && matches_query(item, &q))
-        .cloned()
-        .collect();
+    let (total, enabled_count, disabled_count, linked_count) = count_entries(&app.startups, false);
 
     let chips: Vec<View> = [
         (StartupKindFilter::All, "All Startup"),
@@ -43,10 +32,14 @@ pub fn build_startup_page(
     render_entries_page(
         app,
         context,
-        false,
         "Startup Manager",
-        &base,
-        filtered,
+        total,
+        enabled_count,
+        disabled_count,
+        linked_count,
+        Rc::clone(&app.startup_entries_snapshot),
+        app.startup_snapshot_rev,
+        app.startups_scanning || app.scheduled_tasks_scanning,
         &app.startup_search,
         "Search Run keys, Startup folders, Scheduled Tasks, BHOs, or linked apps...",
         context.callback(|s: Rc<str>| Message::StartupSearchChanged(s.to_string())),
@@ -60,18 +53,7 @@ pub fn build_services_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
-    let q = app.service_search.trim().to_ascii_lowercase();
-    let base: Vec<&StartupEntryItem> = app
-        .startups
-        .iter()
-        .filter(|item| item.kind == StartupKind::WindowsService)
-        .collect();
-    let filtered: Vec<StartupEntryItem> = base
-        .iter()
-        .copied()
-        .filter(|item| app.service_filter.matches(item) && matches_query(item, &q))
-        .cloned()
-        .collect();
+    let (total, enabled_count, disabled_count, linked_count) = count_entries(&app.startups, true);
 
     let chips: Vec<View> = [
         (ServiceFilter::All, "All Services"),
@@ -92,10 +74,14 @@ pub fn build_services_page(
     render_entries_page(
         app,
         context,
-        true,
         "Windows Services",
-        &base,
-        filtered,
+        total,
+        enabled_count,
+        disabled_count,
+        linked_count,
+        Rc::clone(&app.service_entries_snapshot),
+        app.service_snapshot_rev,
+        app.startups_scanning,
         &app.service_search,
         "Search Windows service names, executables, or linked apps...",
         context.callback(|s: Rc<str>| Message::ServiceSearchChanged(s.to_string())),
@@ -105,21 +91,27 @@ pub fn build_services_page(
     )
 }
 
-fn matches_query(item: &StartupEntryItem, q: &str) -> bool {
-    if q.is_empty() {
-        return true;
+fn count_entries(all: &[StartupEntryItem], only_services: bool) -> (usize, usize, usize, usize) {
+    let mut total = 0usize;
+    let mut enabled = 0usize;
+    let mut disabled = 0usize;
+    let mut linked = 0usize;
+    for s in all {
+        let is_svc = s.kind == StartupKind::WindowsService;
+        if is_svc != only_services {
+            continue;
+        }
+        total += 1;
+        if s.disabled {
+            disabled += 1;
+        } else {
+            enabled += 1;
+        }
+        if s.parent_app_id.is_some() {
+            linked += 1;
+        }
     }
-    item.program_name.to_ascii_lowercase().contains(q)
-        || item.command.to_ascii_lowercase().contains(q)
-        || item.location_display.to_ascii_lowercase().contains(q)
-        || item
-            .service_name
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(q))
-        || item
-            .parent_app_name
-            .as_deref()
-            .is_some_and(|p| p.to_ascii_lowercase().contains(q))
+    (total, enabled, disabled, linked)
 }
 
 fn chip_button(label: &str, active: bool, on_click: Callback<()>) -> View {
@@ -139,10 +131,14 @@ fn chip_button(label: &str, active: bool, on_click: Callback<()>) -> View {
 fn render_entries_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
-    is_services: bool,
     title: &str,
-    base: &[&StartupEntryItem],
-    filtered: Vec<StartupEntryItem>,
+    total_count: usize,
+    enabled_count: usize,
+    disabled_count: usize,
+    linked_count: usize,
+    snapshot: Rc<Vec<StartupEntryItem>>,
+    snapshot_rev: u64,
+    is_scanning: bool,
     search_value: &str,
     search_placeholder: &str,
     on_search: Callback<Rc<str>>,
@@ -150,10 +146,7 @@ fn render_entries_page(
     loading_msg: &str,
     empty_msg: &str,
 ) -> View {
-    let enabled_count = base.iter().filter(|s| !s.disabled).count();
-    let disabled_count = base.iter().filter(|s| s.disabled).count();
-    let linked_count = base.iter().filter(|s| s.parent_app_id.is_some()).count();
-
+    let shown_count = snapshot.len();
     let header = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .column_spacing(12.0)
@@ -165,12 +158,7 @@ fn render_entries_page(
                     .font_weight(FontWeight::SEMI_BOLD),
                 TextBlock::new()
                     .text(format!(
-                        "{} shown / {} total  •  {} enabled  •  {} disabled  •  {} linked to installed apps",
-                        filtered.len(),
-                        base.len(),
-                        enabled_count,
-                        disabled_count,
-                        linked_count
+                        "{shown_count} shown / {total_count} total  •  {enabled_count} enabled  •  {disabled_count} disabled  •  {linked_count} linked to installed apps"
                     ))
                     .font_size(12.0)
                     .foreground(Color::argb(190, 210, 210, 210)),
@@ -183,7 +171,7 @@ fn render_entries_page(
                     ProgressRing::new()
                         .width(18.0)
                         .height(18.0)
-                        .is_active(app.startups_scanning),
+                        .is_active(is_scanning),
                     Button::new()
                         .content(if app.startups_scanning {
                             "Scanning..."
@@ -211,7 +199,7 @@ fn render_entries_page(
                 .children(filter_chips),
         ));
 
-    let rows_content: View = if app.startups_scanning && base.is_empty() {
+    let rows_content: View = if is_scanning && total_count == 0 {
         Border::new()
             .padding(Thickness::xy(16.0, 24.0))
             .content(
@@ -226,7 +214,7 @@ fn render_entries_page(
                     )),
             )
             .into()
-    } else if filtered.is_empty() {
+    } else if shown_count == 0 {
         Border::new()
             .padding(Thickness::xy(16.0, 20.0))
             .content(
@@ -236,20 +224,18 @@ fn render_entries_page(
             )
             .into()
     } else {
-        let items_rc = Rc::new(filtered);
-        let selected_id = app.startup_selected_id.clone();
         let sender = context.sender();
-        let rev = (app.startup_list_revision << 1) | u64::from(is_services);
+        let selected_id = app.startup_selected_id.clone();
 
-        let vsrc = VirtualSource::new(
-            rev,
-            items_rc.len(),
+        let virtual_rows = VirtualSource::new(
+            snapshot_rev,
+            shown_count,
             {
-                let snap = Rc::clone(&items_rc);
+                let snap = Rc::clone(&snapshot);
                 move |idx| Key::from(snap[idx].id.as_str())
             },
             {
-                let snap = Rc::clone(&items_rc);
+                let snap = Rc::clone(&snapshot);
                 move |idx| {
                     let entry = &snap[idx];
                     let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
@@ -334,13 +320,13 @@ fn render_entries_page(
 
                     let mut buttons: Vec<View> = Vec::new();
                     if entry.kind != StartupKind::BrowserHelper {
-                        let id_en = entry.id.clone();
-                        let s_en = sender.clone();
+                        let id_tog = entry.id.clone();
+                        let s_tog = sender.clone();
                         buttons.push(
                             Button::new()
                                 .content(if entry.disabled { "Enable" } else { "Disable" })
                                 .on_click(move || {
-                                    let _ = s_en.send(Message::ToggleStartupEnabled(id_en.clone()));
+                                    let _ = s_tog.send(Message::ToggleStartupEnabled(id_tog.clone()));
                                 })
                                 .into(),
                         );
@@ -348,7 +334,7 @@ fn render_entries_page(
                     if entry.kind == StartupKind::WindowsService {
                         if let Some(svc_name) = entry.service_name.as_ref() {
                             let sn = svc_name.clone();
-                            let start_target = !entry.service_running;
+                            let start = !entry.service_running;
                             let s_svc = sender.clone();
                             buttons.push(
                                 Button::new()
@@ -356,7 +342,7 @@ fn render_entries_page(
                                     .on_click(move || {
                                         let _ = s_svc.send(Message::ToggleServiceRunning {
                                             service_name: sn.clone(),
-                                            start: start_target,
+                                            start,
                                         });
                                     })
                                     .into(),
@@ -382,8 +368,7 @@ fn render_entries_page(
                             Button::new()
                                 .content("Delete")
                                 .on_click(move || {
-                                    let _ =
-                                        s_del.send(Message::DeleteStartupEntry(id_del.clone()));
+                                    let _ = s_del.send(Message::DeleteStartupEntry(id_del.clone()));
                                 })
                                 .into(),
                         );
@@ -396,9 +381,8 @@ fn render_entries_page(
                             std::iter::once(
                                 TextBlock::new()
                                     .text(&entry.program_name)
-                                    .font_size(13.5)
+                                    .font_size(14.0)
                                     .font_weight(FontWeight::SEMI_BOLD)
-                                    .text_trimming(TextTrimming::CharacterEllipsis)
                                     .vertical_alignment(VerticalAlignment::Center)
                                     .into(),
                             )
@@ -413,9 +397,9 @@ fn render_entries_page(
                     };
 
                     Border::new()
-                        .height(56.0)
-                        .margin(Thickness::new(0.0, 0.0, 0.0, 5.0))
-                        .padding(Thickness::xy(10.0, 6.0))
+                        .height(62.0)
+                        .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
+                        .padding(Thickness::xy(10.0, 7.0))
                         .corner_radius(CornerRadius::uniform(6.0))
                         .background(row_bg)
                         .content(
@@ -426,15 +410,13 @@ fn render_entries_page(
                                     StackPanel::new()
                                         .grid_column(0)
                                         .spacing(3.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
                                         .children((
                                             title_row,
                                             TextBlock::new()
-                                                .text(&subtitle)
+                                                .text(subtitle)
                                                 .font_size(12.0)
                                                 .foreground(Color::argb(185, 205, 205, 205))
-                                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                                .tooltip(subtitle),
+                                                .text_trimming(TextTrimming::CharacterEllipsis),
                                         )),
                                     StackPanel::new()
                                         .grid_column(1)
@@ -452,7 +434,7 @@ fn render_entries_page(
             .content_orientation(ScrollingContentOrientation::Vertical)
             .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
             .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
-            .content(ItemsRepeater::new().virtual_source(vsrc))
+            .content(ItemsRepeater::new().virtual_source(virtual_rows))
             .into()
     };
 

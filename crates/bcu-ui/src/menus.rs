@@ -349,11 +349,7 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
         .into()
 }
 
-pub fn build_row_context_menu(
-    app_id: String,
-    advanced_mode: bool,
-    sender: LocalSender<Message>,
-) -> Menu {
+fn build_context_menu_items(advanced_mode: bool) -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::item("uninstall", "Uninstall"),
         MenuItem::item("quiet", "Uninstall quietly"),
@@ -394,8 +390,23 @@ pub fn build_row_context_menu(
         MenuItem::item("edit_note", "Edit note..."),
         MenuItem::item("properties", "Properties"),
     ]);
+    items
+}
 
-    Menu::new(items, move |key: Key| {
+pub fn build_table_context_menu(advanced_mode: bool, sender: LocalSender<Message>) -> Menu {
+    Menu::new(build_context_menu_items(advanced_mode), move |key: Key| {
+        if let Some(action) = key_to_str(&key) {
+            let _ = sender.send(Message::RunMenuAction(action.to_string()));
+        }
+    })
+}
+
+pub fn build_row_context_menu(
+    app_id: String,
+    advanced_mode: bool,
+    sender: LocalSender<Message>,
+) -> Menu {
+    Menu::new(build_context_menu_items(advanced_mode), move |key: Key| {
         if let Some(action) = key_to_str(&key) {
             let _ = sender.send(Message::RunRowAction {
                 app_id: app_id.clone(),

@@ -1,7 +1,8 @@
-//! Native WinUI 3 Leftover & Junk Cleaner Page (`NavSection::Leftovers`) + shared confidence styling.
+//! Virtualized Native WinUI 3 Leftover & Junk Cleaner Page (`NavSection::Leftovers`) + shared confidence styling.
 
 use crate::state::{BulkUninstallerApp, Message};
 use bcu_core::{format_kb, ConfidenceLevel};
+use std::rc::Rc;
 use windows_reactor::*;
 
 pub fn confidence_badge_style(level: ConfidenceLevel) -> (Color, &'static str) {
@@ -163,7 +164,7 @@ pub fn build_leftovers_page(
                     )),
             )
             .into()
-    } else if app.junk_nodes.is_empty() {
+    } else if app.junk_nodes_snapshot.is_empty() {
         Border::new()
             .padding(Thickness::xy(16.0, 24.0))
             .content(
@@ -174,23 +175,24 @@ pub fn build_leftovers_page(
             )
             .into()
     } else {
-        let nodes_rc = std::rc::Rc::new(app.junk_nodes.clone());
-        let detail_idx = app.junk_selected_detail_idx;
+        let snap = Rc::clone(&app.junk_nodes_snapshot);
+        let inspected_idx = app.junk_selected_detail_idx;
         let sender = context.sender();
 
-        let vsrc = VirtualSource::new(
-            app.junk_list_revision,
-            nodes_rc.len(),
+        let virtual_rows = VirtualSource::new(
+            app.junk_snapshot_rev,
+            snap.len(),
             {
-                let snap = std::rc::Rc::clone(&nodes_rc);
-                move |idx| Key::from(snap[idx].id.as_str())
+                let snap = Rc::clone(&snap);
+                move |i| Key::from(snap[i].1.id.as_str())
             },
             {
-                let snap = std::rc::Rc::clone(&nodes_rc);
-                move |idx| {
-                    let node = &snap[idx];
+                let snap = Rc::clone(&snap);
+                move |i| {
+                    let (idx, node) = &snap[i];
+                    let orig_idx = *idx;
                     let (conf_bg, conf_lbl) = confidence_badge_style(node.level());
-                    let active_inspect = detail_idx == Some(idx);
+                    let active_inspect = inspected_idx == Some(orig_idx);
                     let row_bg = if active_inspect {
                         Color::argb(42, 31, 111, 235)
                     } else {
@@ -212,13 +214,12 @@ pub fn build_leftovers_page(
                             node.category
                         )
                     };
-                    let target_txt = node.kind.display_target();
                     let s_cb = sender.clone();
                     let s_ins = sender.clone();
                     let s_open = sender.clone();
 
                     Border::new()
-                        .height(56.0)
+                        .height(58.0)
                         .margin(Thickness::new(0.0, 0.0, 0.0, 5.0))
                         .padding(Thickness::xy(10.0, 6.0))
                         .corner_radius(CornerRadius::uniform(6.0))
@@ -233,45 +234,39 @@ pub fn build_leftovers_page(
                                         .is_checked(node.selected)
                                         .on_is_checked_changed(move |v: Option<bool>| {
                                             let _ = s_cb.send(Message::ToggleJunkSelected(
-                                                idx,
+                                                orig_idx,
                                                 v.unwrap_or(false),
                                             ));
                                         }),
-                                    StackPanel::new()
-                                        .grid_column(1)
-                                        .spacing(3.0)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .children((
-                                            StackPanel::new()
-                                                .orientation(Orientation::Horizontal)
-                                                .spacing(8.0)
-                                                .children((
-                                                    Border::new()
-                                                        .padding(Thickness::xy(7.0, 2.0))
-                                                        .corner_radius(CornerRadius::uniform(4.0))
-                                                        .background(conf_bg)
-                                                        .content(
-                                                            TextBlock::new()
-                                                                .text(format!(
-                                                                    "{conf_lbl} ({:+})",
-                                                                    node.raw_score()
-                                                                ))
-                                                                .font_size(11.0),
-                                                        ),
-                                                    TextBlock::new()
-                                                        .text(meta_line)
-                                                        .font_size(12.0)
-                                                        .font_weight(FontWeight::SEMI_BOLD)
-                                                        .text_trimming(TextTrimming::CharacterEllipsis)
-                                                        .vertical_alignment(VerticalAlignment::Center),
-                                                )),
-                                            TextBlock::new()
-                                                .text(&target_txt)
-                                                .font_size(12.0)
-                                                .foreground(Color::argb(195, 220, 220, 220))
-                                                .text_trimming(TextTrimming::CharacterEllipsis)
-                                                .tooltip(target_txt),
-                                        )),
+                                    StackPanel::new().grid_column(1).spacing(3.0).children((
+                                        StackPanel::new()
+                                            .orientation(Orientation::Horizontal)
+                                            .spacing(8.0)
+                                            .children((
+                                                Border::new()
+                                                    .padding(Thickness::xy(7.0, 2.0))
+                                                    .corner_radius(CornerRadius::uniform(4.0))
+                                                    .background(conf_bg)
+                                                    .content(
+                                                        TextBlock::new()
+                                                            .text(format!(
+                                                                "{conf_lbl} ({:+})",
+                                                                node.raw_score()
+                                                            ))
+                                                            .font_size(11.0),
+                                                    ),
+                                                TextBlock::new()
+                                                    .text(meta_line)
+                                                    .font_size(12.0)
+                                                    .font_weight(FontWeight::SEMI_BOLD)
+                                                    .vertical_alignment(VerticalAlignment::Center),
+                                            )),
+                                        TextBlock::new()
+                                            .text(node.kind.display_target())
+                                            .font_size(12.0)
+                                            .foreground(Color::argb(195, 220, 220, 220))
+                                            .text_trimming(TextTrimming::CharacterEllipsis),
+                                    )),
                                     StackPanel::new()
                                         .grid_column(2)
                                         .orientation(Orientation::Horizontal)
@@ -279,10 +274,12 @@ pub fn build_leftovers_page(
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children((
                                             Button::new().content("Inspect").on_click(move || {
-                                                let _ = s_ins.send(Message::InspectJunkNode(idx));
+                                                let _ =
+                                                    s_ins.send(Message::InspectJunkNode(orig_idx));
                                             }),
                                             Button::new().content("Open").on_click(move || {
-                                                let _ = s_open.send(Message::OpenJunkLocation(idx));
+                                                let _ = s_open
+                                                    .send(Message::OpenJunkLocation(orig_idx));
                                             }),
                                         )),
                                 )),
@@ -295,7 +292,7 @@ pub fn build_leftovers_page(
             .content_orientation(ScrollingContentOrientation::Vertical)
             .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
             .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
-            .content(ItemsRepeater::new().virtual_source(vsrc))
+            .content(ItemsRepeater::new().virtual_source(virtual_rows))
             .into()
     };
 
@@ -412,12 +409,7 @@ pub fn build_leftovers_page(
     for bv in body_views {
         let r = main_children.len() as i32;
         rows_spec.push(GridLength::Auto);
-        main_children.push(
-            Border::new()
-                .grid_row(r)
-                .content(bv)
-                .into(),
-        );
+        main_children.push(Border::new().grid_row(r).content(bv).into());
     }
     let split_row = main_children.len() as i32;
     rows_spec.push(GridLength::STAR);

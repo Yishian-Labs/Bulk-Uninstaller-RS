@@ -1,7 +1,7 @@
 //! 21-column sortable virtualized table with icons, row tinting, checkboxes,
 //! interactive squarified Treemap, and Color Legend.
 
-use crate::menus::build_row_context_menu;
+use crate::menus::{build_row_context_menu, build_table_context_menu};
 use crate::state::{BulkUninstallerApp, Message, TreemapCache};
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
@@ -187,10 +187,9 @@ pub fn build_table_and_treemap(
 
                 let id_click = item.id.clone();
                 let id_dbl = item.id.clone();
-                let id_menu = item.id.clone();
                 let s_click = sender.clone();
                 let s_dbl = sender.clone();
-                let s_menu = sender.clone();
+                let was_selected = is_selected;
 
                 Border::new()
                     .width(total_table_w)
@@ -205,6 +204,11 @@ pub fn build_table_and_treemap(
                                 id: id_click.clone(),
                                 toggle: ev.modifiers.contains(InputModifiers::CONTROL),
                             });
+                        } else if ev.is_right_button_pressed && !was_selected {
+                            let _ = s_click.send(Message::SelectApp {
+                                id: id_click.clone(),
+                                toggle: false,
+                            });
                         }
                     })
                     .on_double_tapped(move || {
@@ -216,7 +220,6 @@ pub fn build_table_and_treemap(
                             .column_spacing(10.0)
                             .children(row_cells),
                     )
-                    .menu(build_row_context_menu(id_menu, advanced_mode, s_menu))
             }
         },
     );
@@ -244,7 +247,11 @@ pub fn build_table_and_treemap(
                         .content_orientation(ScrollingContentOrientation::Both)
                         .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
                         .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
-                        .content(ItemsRepeater::new().virtual_source(virtual_rows)),
+                        .content(
+                            ItemsRepeater::new()
+                                .virtual_source(virtual_rows)
+                                .menu(build_table_context_menu(advanced_mode, sender)),
+                        ),
                 )),
         );
 

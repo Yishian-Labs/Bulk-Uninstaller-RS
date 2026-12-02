@@ -254,7 +254,6 @@ impl JunkManager {
         if targets.is_empty() {
             return Vec::new();
         }
-        crate::win32::run_low_priority_rayon(|| {
 
         // Shared system-wide indexes built once
         let drive_roots = common_drive_roots();
@@ -946,14 +945,12 @@ impl JunkManager {
             .collect();
 
         clean_up_results(raw_nodes)
-        })
     }
 
     /// 22. ProgramFilesOrphans (`ProgramFilesOrphans.cs` parity):
     /// Scans all `Program Files` and user `Programs` folders for unregistered/orphan directories
     /// not owned by any discovered app, scoring each by executables, empty state, and name overlap.
     pub fn scan_program_files_orphans(all_apps: &[AppEntry]) -> Vec<JunkNode> {
-        crate::win32::run_low_priority_rayon(|| {
         let pf_dirs = program_files_dirs(true);
         let other_locs: Vec<String> = all_apps
             .iter()
@@ -993,7 +990,6 @@ impl JunkManager {
             .collect();
 
         clean_up_results(raw)
-        })
     }
 }
 

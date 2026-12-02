@@ -13,7 +13,7 @@ pub mod uninstaller;
 pub mod win32;
 
 pub use cache::CertificateCache;
-pub use discovery::discover_installed_apps;
+pub use discovery::{discover_installed_apps, discover_installed_apps_with_startups};
 pub use lists::{
     export_batch_script, export_store_ps1, format_clipboard_template, sort_app_indices, AppField,
     BasicFilterState, ComparisonMethod, Filter, FilterCondition, FilterPreset, RowCategoryColor,

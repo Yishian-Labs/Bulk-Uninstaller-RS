@@ -38,7 +38,7 @@ impl Component for BulkUninstallerApp {
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
         context.window_visuals(
             WindowVisuals::new()
-                .backdrop(SystemBackdrop::None)
+                .backdrop(SystemBackdrop::Mica)
                 .client_size(1440.0, 860.0)
                 .constraints(WindowConstraints {
                     min_width: Some(980.0),
@@ -219,6 +219,19 @@ impl BulkUninstallerApp {
 }
 
 fn main() {
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| (n.get() / 2).clamp(2, 6))
+        .unwrap_or(4);
+    let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_threads)
+        .start_handler(|_| unsafe {
+            windows_sys::Win32::System::Threading::SetThreadPriority(
+                windows_sys::Win32::System::Threading::GetCurrentThread(),
+                -1,
+            );
+        })
+        .build_global();
+
     if let Err(err) = App::run_component::<BulkUninstallerApp>(()) {
         eprintln!("Failed to launch WinUI 3 shell: {err:?}");
         std::process::exit(1);
