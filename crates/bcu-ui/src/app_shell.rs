@@ -152,9 +152,8 @@ impl Application for BcuShell {
         match message {
             ShellMsg::BeginExecution(plan_box) => {
                 let plan = *plan_box;
-                let needs_small = !plan.settings.simulate
-                    && (plan.settings.restore_points_mode != RestorePointsMode::Never
-                        || !plan.settings.pre_commands.is_empty());
+                let needs_small = plan.settings.restore_points_mode != RestorePointsMode::Never
+                    || !plan.settings.pre_commands.is_empty();
                 let shared = Rc::new(RefCell::new(SharedExecutionData {
                     plan,
                     restore_guard: Arc::new(Mutex::new(None)),
@@ -202,9 +201,7 @@ impl Application for BcuShell {
                     g.junk_targets = targets.clone();
                     g.final_entries = final_entries;
 
-                    let sim = g.plan.settings.simulate;
                     if !aborted
-                        && !sim
                         && !targets.is_empty()
                         && g.plan.app_settings.auto_scan_junk_after_uninstall
                         && g.plan.app_settings.remove_junk_mode != YesNoAsk::No
@@ -244,15 +241,20 @@ impl Application for BcuShell {
                 move_to_trash,
                 backup_dir,
             } => {
+                let is_empty = selected_nodes.is_empty();
                 if let Some(ex) = &self.exec {
                     let mut g = ex.borrow_mut();
                     g.junk_delete_nodes = selected_nodes;
                     g.junk_move_to_trash = move_to_trash;
                     g.junk_backup_dir = backup_dir;
                 }
-                self.stage = ShellStage::SmallProgress;
-                self.small_kind = SmallProgressKind::CleanupAndPostCommands { delete_junk: true };
-                context.show_window("small_progress");
+                if is_empty {
+                    self.enter_post_commands_or_finish(context);
+                } else {
+                    self.stage = ShellStage::SmallProgress;
+                    self.small_kind = SmallProgressKind::CleanupAndPostCommands { delete_junk: true };
+                    context.show_window("small_progress");
+                }
             }
             ShellMsg::PostCommandsFinished {
                 aborted,

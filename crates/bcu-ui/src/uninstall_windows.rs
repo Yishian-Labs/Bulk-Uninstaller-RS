@@ -595,7 +595,10 @@ impl SmallProgressWindow {
     }
 
     fn spawn_create_restore_point(&mut self, context: &ComponentContext<Self>) {
-        let app_names: usize = self.exec.borrow().plan.entries.len();
+        let (app_names, sim) = {
+            let g = self.exec.borrow();
+            (g.plan.entries.len(), g.plan.settings.simulate)
+        };
         let desc = tr_fmt(
             self.lang,
             "small.creating_rp",
@@ -608,11 +611,16 @@ impl SmallProgressWindow {
         };
         let holder = Arc::clone(&self.rp_guard_holder);
         context.spawn_background(move |_cancel| {
-            let res = RestorePointGuard::begin(&rp_desc).map(|g| {
-                if let Ok(mut lock) = holder.lock() {
-                    *lock = Some(g);
-                }
-            });
+            let res = if sim {
+                std::thread::sleep(Duration::from_millis(600));
+                Ok(())
+            } else {
+                RestorePointGuard::begin(&rp_desc).map(|g| {
+                    if let Ok(mut lock) = holder.lock() {
+                        *lock = Some(g);
+                    }
+                })
+            };
             SmallProgressMsg::RestorePointDone(res)
         });
     }
@@ -666,12 +674,13 @@ impl SmallProgressWindow {
     }
 
     fn spawn_junk_delete(&mut self, context: &ComponentContext<Self>) {
-        let (nodes, move_to_trash, backup_dir) = {
+        let (nodes, move_to_trash, backup_dir, sim) = {
             let g = self.exec.borrow();
             (
                 g.junk_delete_nodes.clone(),
                 g.junk_move_to_trash,
                 g.junk_backup_dir.clone(),
+                g.plan.settings.simulate,
             )
         };
         let slot = Arc::new(Mutex::new((0usize, nodes.len().max(1), String::new())));
@@ -681,17 +690,32 @@ impl SmallProgressWindow {
             SmallProgressMsg::PollDeleteProgress,
         ));
         context.spawn_background(move |_cancel| {
-            let refs: Vec<&JunkNode> = nodes.iter().collect();
-            let report = delete_junk_nodes_with_progress(
-                &refs,
-                move_to_trash,
-                backup_dir.as_deref(),
-                |done, total, target| {
+            let report = if sim {
+                let total = nodes.len();
+                let mut rep = JunkCleanupReport::default();
+                for (idx, node) in nodes.iter().enumerate() {
+                    let lbl = node.kind.display_target();
                     if let Ok(mut g) = slot.lock() {
-                        *g = (done, total, target.to_string());
+                        *g = (idx + 1, total.max(1), lbl);
                     }
-                },
-            );
+                    rep.deleted_count += 1;
+                    rep.freed_kb += node.size_kb();
+                    std::thread::sleep(Duration::from_millis(75));
+                }
+                rep
+            } else {
+                let refs: Vec<&JunkNode> = nodes.iter().collect();
+                delete_junk_nodes_with_progress(
+                    &refs,
+                    move_to_trash,
+                    backup_dir.as_deref(),
+                    |done, total, target| {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = (done, total, target.to_string());
+                        }
+                    },
+                )
+            };
             SmallProgressMsg::DeleteDone(report)
         });
     }
@@ -1114,24 +1138,36 @@ impl Component for UninstallProgressWindow {
             .as_deref()
             .and_then(|id| snap.entries.iter().find(|e| e.id == id));
 
-        let toolbar_btn = |glyph: &str, label_key: &str, msg: ProgMsg, enabled: bool| -> View {
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .padding(Thickness::xy(8.0, 5.0))
-                .is_enabled(enabled)
-                .content(
+        let icon_text_btn =
+            |glyph: &str, label_key: &str, msg: ProgMsg, enabled: bool, show_text: bool| -> View {
+                let content: View = if show_text {
                     StackPanel::new()
                         .orientation(Orientation::Horizontal)
                         .spacing(5.0)
                         .children((
                             FontIcon::new().glyph(glyph).font_size(14.0),
-                            TextBlock::new().text(tr_key(lang, label_key)).font_size(12.0),
-                        )),
-                )
-                .on_click(context.message(msg))
-                .tooltip(tr_key(lang, label_key))
-                .into()
-        };
+                            TextBlock::new()
+                                .text(tr_key(lang, label_key))
+                                .font_size(12.0)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        ))
+                        .into()
+                } else {
+                    FontIcon::new().glyph(glyph).font_size(14.0).into()
+                };
+                Button::new()
+                    .style(ButtonStyle::Subtle)
+                    .padding(if show_text {
+                        Thickness::xy(8.0, 5.0)
+                    } else {
+                        Thickness::xy(9.0, 6.0)
+                    })
+                    .is_enabled(enabled)
+                    .content(content)
+                    .on_click(context.message(msg))
+                    .tooltip(tr_key(lang, label_key))
+                    .into()
+            };
 
         let can_run = sel_entry.is_some_and(|e| {
             matches!(
@@ -1146,6 +1182,16 @@ impl Component for UninstallProgressWindow {
             e.install_location.is_some() || e.uninstaller_location.is_some()
         });
 
+        let toolbar_sep = || -> View {
+            Border::new()
+                .width(1.0)
+                .height(18.0)
+                .margin(Thickness::xy(4.0, 0.0))
+                .background(ThemeBrush::CardStroke)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into()
+        };
+
         let toolbar = Border::new()
             .padding(Thickness::xy(6.0, 4.0))
             .background(ThemeBrush::CardBackground)
@@ -1153,52 +1199,56 @@ impl Component for UninstallProgressWindow {
             .border_thickness(Thickness::uniform(1.0))
             .corner_radius(CornerRadius::uniform(6.0))
             .content(
-                ScrollViewer::new()
-                    .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
-                    .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                    .content(
+                Grid::new()
+                    .columns([GridLength::STAR, GridLength::Auto])
+                    .children((
                         StackPanel::new()
+                            .grid_column(0)
                             .orientation(Orientation::Horizontal)
-                            .spacing(4.0)
+                            .spacing(2.0)
                             .children((
-                                toolbar_btn("\u{E768}", "prog.run_now", ProgMsg::RunNow, can_run),
-                                toolbar_btn("\u{E72A}", "prog.skip", ProgMsg::SkipSelected, can_skip),
-                                toolbar_btn("\u{E71A}", "prog.kill", ProgMsg::TerminateSelected, can_kill),
-                                toolbar_btn(
+                                icon_text_btn("\u{E768}", "prog.run_now", ProgMsg::RunNow, can_run, false),
+                                icon_text_btn("\u{E72A}", "prog.skip", ProgMsg::SkipSelected, can_skip, true),
+                                icon_text_btn("\u{E71A}", "prog.kill", ProgMsg::TerminateSelected, can_kill, true),
+                                icon_text_btn(
                                     "\u{E8FB}",
                                     "prog.manual",
                                     ProgMsg::ManualUninstallSelected,
                                     sel_entry.is_some(),
+                                    false,
                                 ),
-                                Border::new()
-                                    .width(1.0)
-                                    .margin(Thickness::xy(4.0, 4.0))
-                                    .background(ThemeBrush::CardStroke),
-                                toolbar_btn(
+                                toolbar_sep(),
+                                icon_text_btn(
                                     "\u{E8B7}",
                                     "prog.open_dir",
                                     ProgMsg::OpenInstallDirSelected,
                                     can_dir,
+                                    false,
                                 ),
-                                toolbar_btn(
+                                icon_text_btn(
                                     "\u{E946}",
                                     "prog.props",
                                     ProgMsg::OpenPropertiesSelected,
                                     sel_entry.is_some(),
+                                    false,
                                 ),
-                                Border::new()
-                                    .width(1.0)
-                                    .margin(Thickness::xy(4.0, 4.0))
-                                    .background(ThemeBrush::CardStroke),
-                                toolbar_btn(
+                            )),
+                        StackPanel::new()
+                            .grid_column(1)
+                            .orientation(Orientation::Horizontal)
+                            .spacing(2.0)
+                            .children((
+                                toolbar_sep(),
+                                icon_text_btn(
                                     "\u{E713}",
                                     "prog.settings",
                                     ProgMsg::OpenLiveSettings,
                                     true,
+                                    false,
                                 ),
-                                toolbar_btn("\u{E897}", "prog.help", ProgMsg::ToggleHelp, true),
+                                icon_text_btn("\u{E897}", "prog.help", ProgMsg::ToggleHelp, true, false),
                             )),
-                    ),
+                    )),
             );
 
         // Grouped entries by UninstallStatus (BCU order: Uninstalling, Paused, Waiting, Failed, Protected, Skipped, Completed)

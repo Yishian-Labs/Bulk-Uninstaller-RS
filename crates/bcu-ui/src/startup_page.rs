@@ -525,9 +525,6 @@ fn render_entries_page(
     let lang = app.lang();
     let shown_count = snapshot.len();
     let mut header_right: Vec<View> = Vec::new();
-    if let Some(sel) = scope_selector {
-        header_right.push(sel);
-    }
     header_right.push(
         ToggleSwitch::new()
             .off_content(tr_key(lang, "startup.show_protected"))
@@ -536,13 +533,15 @@ fn render_entries_page(
             .on_toggled(context.callback(Message::ToggleShowProtectedStartups))
             .into(),
     );
-    header_right.push(
-        ProgressRing::new()
-            .width(18.0)
-            .height(18.0)
-            .is_active(is_scanning)
-            .into(),
-    );
+    if is_scanning {
+        header_right.push(
+            ProgressRing::new()
+                .width(18.0)
+                .height(18.0)
+                .is_active(true)
+                .into(),
+        );
+    }
     header_right.push(
         Button::new()
             .content(if app.startups_scanning {
@@ -582,26 +581,43 @@ fn render_entries_page(
             StackPanel::new()
                 .grid_column(1)
                 .orientation(Orientation::Horizontal)
+                .horizontal_alignment(HorizontalAlignment::Right)
                 .spacing(12.0)
                 .vertical_alignment(VerticalAlignment::Center)
                 .children(header_right),
         ));
 
-    let filter_bar = Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .column_spacing(10.0)
-        .children((
-            TextBox::new()
-                .grid_column(0)
-                .placeholder_text(search_placeholder)
-                .text(search_value)
-                .on_text_changed(on_search),
-            StackPanel::new()
-                .grid_column(1)
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .children(filter_chips),
-        ));
+    let mut filter_right: Vec<View> = filter_chips;
+    if let Some(sel) = scope_selector {
+        filter_right.push(sel);
+    }
+    let filter_bar: View = if filter_right.is_empty() {
+        TextBox::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .placeholder_text(search_placeholder)
+            .text(search_value)
+            .on_text_changed(on_search)
+            .into()
+    } else {
+        Grid::new()
+            .columns([GridLength::STAR, GridLength::Auto])
+            .column_spacing(10.0)
+            .children((
+                TextBox::new()
+                    .grid_column(0)
+                    .placeholder_text(search_placeholder)
+                    .text(search_value)
+                    .on_text_changed(on_search),
+                StackPanel::new()
+                    .grid_column(1)
+                    .orientation(Orientation::Horizontal)
+                    .horizontal_alignment(HorizontalAlignment::Right)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .spacing(6.0)
+                    .children(filter_right),
+            ))
+            .into()
+    };
 
     let sort_header = Border::new()
         .padding(Thickness::xy(10.0, 2.0))
