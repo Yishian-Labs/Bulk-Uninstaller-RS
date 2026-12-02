@@ -2,7 +2,8 @@
 
 use crate::cache::CertificateCache;
 use crate::model::{
-    AppEntry, CertificateInfo, CertificateStatus, DiscoveryConfig, MachineType, UninstallerType,
+    strip_version_from_name, AppEntry, CertificateInfo, CertificateStatus, DiscoveryConfig,
+    MachineType, UninstallerType,
 };
 use crate::win32::{
     contains_nsis_signature, enum_reg_subkeys, extract_icon_bmp, fast_dir_size_kb,
@@ -119,31 +120,60 @@ fn is_valid_install_location(path: &Path) -> bool {
     path.is_dir() && !is_system_directory(path) && path.parent().is_some()
 }
 
-fn is_binary_subdir(name: &str) -> bool {
+pub(crate) fn is_binary_subdir(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "bin",
+        "binaries",
+        "program",
+        "client",
+        "app",
+        "application",
+        "win10",
+        "win81",
+        "win8",
+        "win7",
+        "win",
+    ];
+    const POSTFIXES: &[&str] = &[
+        "arm64", "aarch64", "x86-64", "x86_64", "ia-64", "ia64", "ia-32", "ia32", "x64", "x86",
+        "x32", "64", "32", "release", "runtime",
+    ];
     let lc = name.to_ascii_lowercase();
-    matches!(
-        lc.as_str(),
-        "bin"
-            | "binaries"
-            | "x64"
-            | "x86"
-            | "win64"
-            | "win32"
-            | "app"
-            | "program"
-            | "release"
-            | "runtime"
-            | "client"
-    ) || lc.starts_with("app-")
+    PREFIXES.iter().any(|p| lc.starts_with(p))
+        || POSTFIXES.iter().any(|p| lc.starts_with(p))
+        || lc.starts_with("app-")
 }
 
-fn is_iso_lang_dir(name: &str) -> bool {
+pub(crate) fn is_iso_lang_dir(name: &str) -> bool {
     let bytes = name.as_bytes();
     (bytes.len() == 2 && bytes.iter().all(u8::is_ascii_alphabetic))
         || (bytes.len() == 5
             && bytes[2] == b'-'
             && bytes[..2].iter().all(u8::is_ascii_alphabetic)
             && bytes[3..].iter().all(u8::is_ascii_alphabetic))
+}
+
+/// Exact BCUninstaller `ExecutableAttributeExtractor.FillInformationFromFileAttribs` display name rule:
+/// prefers `FileDescription` (stripped of trailing version) unless `ProductName` is longer and non-empty.
+pub(crate) fn pick_bcu_exe_display_name(
+    file_description: Option<&str>,
+    product_name: Option<&str>,
+) -> Option<String> {
+    let fd = file_description
+        .map(|s| strip_version_from_name(s.trim()))
+        .unwrap_or_default();
+    let pn = product_name.map(str::trim).unwrap_or_default();
+    if !fd.is_empty() {
+        if !pn.is_empty() && pn.chars().count() > fd.chars().count() {
+            Some(pn.to_string())
+        } else {
+            Some(fd)
+        }
+    } else if !pn.is_empty() {
+        Some(pn.to_string())
+    } else {
+        None
+    }
 }
 
 /// Collects and sorts `.exe` candidates inside `install_location` using BCU's Sift4 ranking + penalties.

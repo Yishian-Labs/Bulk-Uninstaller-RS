@@ -1,10 +1,12 @@
 //! Native MSI (`msi.dll`) enumeration and metadata enrichment.
 
 use crate::model::{AppEntry, UninstallerType};
-use crate::win32::{from_wide_nul, to_wide};
+use crate::win32::{
+    enum_reg_subkeys, from_wide_nul, read_reg_values_map, to_wide, RegHive, RegValue, RegView,
+};
 use rayon::prelude::*;
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::{
     MsiEnumProductsW, MsiGetProductInfoW, MsiQueryProductStateW, INSTALLSTATE_ABSENT,
     INSTALLSTATE_DEFAULT,
@@ -139,4 +141,113 @@ pub fn enrich_msi_entries(entries: &mut [AppEntry], msi_products: &HashSet<Strin
             entry.install_date = query_msi_info(&guid_w, "InstallDate");
         }
     });
+
+    // Fast registry fallback for MSI entries still missing InstallLocation:
+    // resolves shared directory from Installer\UserData\S-1-5-18\Components (prevents
+    // DirectoryFactory from flagging C:\Program Files\dotnet as an unregistered portable app).
+    let need_loc: HashMap<String, usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.uninstaller_kind == UninstallerType::Msiexec && e.install_location.is_none()
+        })
+        .filter_map(|(idx, e)| {
+            e.bundle_provider_key
+                .as_deref()
+                .and_then(pack_msi_guid)
+                .map(|packed| (packed, idx))
+        })
+        .collect();
+
+    if !need_loc.is_empty() {
+        let comp_root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components";
+        let subkeys = enum_reg_subkeys(RegHive::LocalMachine, comp_root, RegView::Key64);
+        let hits: Vec<(usize, PathBuf)> = subkeys
+            .par_iter()
+            .flat_map_iter(|sub| {
+                let sub_path = format!(r"{comp_root}\{sub}");
+                let mut local = Vec::new();
+                if let Some(vals) =
+                    read_reg_values_map(RegHive::LocalMachine, &sub_path, RegView::Key64)
+                {
+                    for (_key_lc, (orig_name, val_data)) in vals {
+                        let packed = orig_name.to_ascii_uppercase();
+                        let Some(&idx) = need_loc.get(&packed) else {
+                            continue;
+                        };
+                        if let RegValue::String(raw_p) = val_data {
+                            let clean = raw_p.trim().trim_start_matches(['?', '*']);
+                            if clean.len() >= 4
+                                && clean.as_bytes().get(1).is_some_and(|&b| b == b':')
+                            {
+                                if let Some(root_dir) = extract_program_root_dir(Path::new(clean)) {
+                                    local.push((idx, root_dir));
+                                }
+                            }
+                        }
+                    }
+                }
+                local
+            })
+            .collect();
+
+        let mut dir_votes: HashMap<usize, HashMap<String, (PathBuf, usize)>> = HashMap::new();
+        for (idx, root_dir) in hits {
+            let key = root_dir.to_string_lossy().to_ascii_lowercase();
+            let votes = dir_votes.entry(idx).or_default();
+            votes
+                .entry(key)
+                .and_modify(|(_, c)| *c += 1)
+                .or_insert((root_dir, 1));
+        }
+        for (idx, votes) in dir_votes {
+            if let Some((best_dir, _)) = votes.into_values().max_by_key(|(_, c)| *c) {
+                if best_dir.is_dir() {
+                    entries[idx].install_location = Some(best_dir);
+                }
+            }
+        }
+    }
+}
+
+/// Converts `{AABBCCDD-EEFF-GGHH-IIJJ-KKLLMMNNOOPP}` -> MSI packed 32-char hex string.
+fn pack_msi_guid(guid: &str) -> Option<String> {
+    const PATTERN: &[usize] = &[8, 4, 4, 2, 2, 2, 2, 2, 2, 2, 2];
+    let hex: String = guid.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut out = String::with_capacity(32);
+    let mut pos = 0usize;
+    for &len in PATTERN {
+        let seg = &hex[pos..pos + len];
+        for c in seg.chars().rev() {
+            out.push(c.to_ascii_uppercase());
+        }
+        pos += len;
+    }
+    Some(out)
+}
+
+/// Maps a component path like `C:\Program Files\dotnet\sdk\...\foo.dll` to its top app directory `C:\Program Files\dotnet`.
+fn extract_program_root_dir(p: &Path) -> Option<PathBuf> {
+    let comps: Vec<_> = p.components().collect();
+    if comps.len() < 4 {
+        return p.parent().map(Path::to_path_buf);
+    }
+    let s = p.to_string_lossy().to_ascii_lowercase();
+    let base_depth = if s.contains(r"\program files (x86)\") || s.contains(r"\program files\") {
+        3
+    } else {
+        return p.parent().map(Path::to_path_buf);
+    };
+    if comps.len() > base_depth {
+        let mut buf = PathBuf::new();
+        for c in &comps[..=base_depth] {
+            buf.push(c.as_os_str());
+        }
+        Some(buf)
+    } else {
+        p.parent().map(Path::to_path_buf)
+    }
 }

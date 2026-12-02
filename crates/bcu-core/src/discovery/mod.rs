@@ -103,10 +103,35 @@ fn merge_results(base: &mut Vec<AppEntry>, incoming: Vec<AppEntry>) {
     }
 
     for item in incoming {
+        let can_name_match = |candidate_idx: usize| -> bool {
+            if let (Some(r1), Some(r2)) = (
+                base[candidate_idx].rating_id.as_deref(),
+                item.rating_id.as_deref(),
+            ) {
+                if !r1.eq_ignore_ascii_case(r2) {
+                    return false;
+                }
+            }
+            match (
+                base[candidate_idx].install_location.as_deref(),
+                item.install_location.as_deref(),
+            ) {
+                (Some(a), Some(b)) => {
+                    let na = norm_path(a);
+                    let nb = norm_path(b);
+                    na == nb
+                        || na.starts_with(&format!("{nb}\\"))
+                        || nb.starts_with(&format!("{na}\\"))
+                }
+                _ => true,
+            }
+        };
+
         let match_idx = item
             .rating_id
             .as_deref()
             .and_then(|r| by_rating.get(&r.to_ascii_lowercase()).copied())
+            .filter(|&idx| can_name_match(idx))
             .or_else(|| {
                 item.install_location
                     .as_deref()
@@ -114,13 +139,17 @@ fn merge_results(base: &mut Vec<AppEntry>, incoming: Vec<AppEntry>) {
             })
             .or_else(|| {
                 let k = norm_alnum_name(&item.display_name_trimmed());
-                (k.len() >= 4).then(|| by_name.get(&k).copied()).flatten()
+                (k.len() >= 4)
+                    .then(|| by_name.get(&k).copied())
+                    .flatten()
+                    .filter(|&idx| can_name_match(idx))
             })
             .or_else(|| {
                 let k_full = norm_alnum_name(&item.display_name);
                 (k_full.len() >= 4)
                     .then(|| by_name.get(&k_full).copied())
                     .flatten()
+                    .filter(|&idx| can_name_match(idx))
             });
 
         if let Some(idx) = match_idx {

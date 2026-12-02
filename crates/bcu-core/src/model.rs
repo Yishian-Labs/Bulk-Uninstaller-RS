@@ -197,7 +197,7 @@ impl Default for DiscoveryConfig {
             scan_steam: true,
             scan_store_apps: true,
             scan_oculus: true,
-            scan_win_features: false,
+            scan_win_features: true,
             scan_win_updates: false,
             scan_winget: false,
             folders_auto_detect: true,
