@@ -304,12 +304,12 @@ fn toolbar_btn(label: &str, glyph: &str, enabled: bool, on_click: Callback<()>) 
 
 fn toolbar_sep(is_dark: bool) -> View {
     let sep_color = if is_dark {
-        Color::argb(95, 255, 255, 255)
+        Color::argb(65, 255, 255, 255)
     } else {
-        Color::argb(75, 0, 0, 0)
+        Color::argb(55, 0, 0, 0)
     };
     Border::new()
-        .width(1.5)
+        .width(1.0)
         .height(22.0)
         .margin(Thickness::xy(6.0, 0.0))
         .background(sep_color)
@@ -369,7 +369,7 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
             ),
             toolbar_btn(
                 tr_key(lang, "toolbar.quiet"),
-                "\u{E768}",
+                "\u{E945}",
                 has_sel,
                 context.message(Message::RunMenuAction("quiet".to_string())),
             ),
