@@ -20,11 +20,16 @@ use bcu_core::uninstaller::{
     terminate_processes, BulkUninstallEntry, RestorePointsMode, RunningAppProcess, TaskControl,
     TargetMatchResult, UninstallProgressSnapshot, UninstallStatus, UninstallationSettings,
 };
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
-use windows_reactor::{Color, ComponentTimer, EncodedImage, WindowSize};
+use windows_reactor::{
+    Color, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
+    ScrollViewMetrics, WindowSize,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
@@ -119,6 +124,7 @@ pub enum Message {
 
     // Selection & sorting
     SelectApp { id: String, toggle: bool },
+    SelectFromTreemap { id: String, toggle: bool },
     SelectAll,
     DeselectAll,
     InvertSelection,
@@ -302,10 +308,19 @@ pub struct BulkUninstallerApp {
 
     pub status_note: String,
     pub window_size: WindowSize,
+    pub table_scroll_ref: ElementRef<ScrollView>,
+    pub table_scroll_metrics: Rc<Cell<ScrollViewMetrics>>,
+    pub _table_scroll_obs: ElementObservation,
 }
 
 impl BulkUninstallerApp {
     pub fn new(apps_init: bool) -> Self {
+        let table_scroll_ref = ElementRef::<ScrollView>::new();
+        let table_scroll_metrics = Rc::new(Cell::new(ScrollViewMetrics::default()));
+        let metrics_cell = Rc::clone(&table_scroll_metrics);
+        let _table_scroll_obs = table_scroll_ref.observe_view(move |m| {
+            metrics_cell.set(m);
+        });
         Self {
             section: NavSection::Applications,
             apps: Vec::new(),
@@ -363,6 +378,56 @@ impl BulkUninstallerApp {
                 width: 1440.0,
                 height: 860.0,
             },
+            table_scroll_ref,
+            table_scroll_metrics,
+            _table_scroll_obs,
+        }
+    }
+
+    pub fn apply_app_selection(&mut self, id: &str, toggle: bool) {
+        if toggle {
+            if !self.selected_ids.remove(id) {
+                self.selected_ids.insert(id.to_string());
+            }
+        } else {
+            self.selected_ids.clear();
+            self.selected_ids.insert(id.to_string());
+        }
+        self.primary_selected_id = Some(id.to_string());
+        self.list_revision = self.list_revision.wrapping_add(1);
+        if let Some(app) = self.apps.iter().find(|a| a.id == id) {
+            let sel_kb: u64 = self.selected_apps().iter().map(|a| a.estimated_size_kb).sum();
+            self.status_note = format!(
+                "{} selected ({}) · {} [{}]",
+                self.selected_ids.len(),
+                format_kb(sel_kb),
+                app.display_name,
+                app.uninstaller_kind.display_name()
+            );
+        }
+    }
+
+    pub fn scroll_to_app_in_table(&self, id: &str) {
+        if let Some(row_pos) = self
+            .filtered_indices
+            .iter()
+            .position(|&idx| self.apps[idx].id == id)
+        {
+            let metrics = self.table_scroll_metrics.get();
+            let row_h = 32.0_f64;
+            let vp_h = if metrics.viewport_height > 40.0 {
+                metrics.viewport_height
+            } else {
+                (self.window_size.height - 380.0).max(200.0)
+            };
+            let row_top = (row_pos as f64) * row_h;
+            let target_y = (row_top - (vp_h - row_h) * 0.5).max(0.0);
+            let _ = self.table_scroll_ref.request_scroll_to(
+                metrics.horizontal_offset,
+                target_y,
+                true,
+                |_| {},
+            );
         }
     }
 
@@ -475,26 +540,11 @@ impl BulkUninstallerApp {
             }
             Message::WindowResized(size) => self.window_size = size,
             Message::SelectApp { id, toggle } => {
-                if toggle {
-                    if !self.selected_ids.remove(&id) {
-                        self.selected_ids.insert(id.clone());
-                    }
-                } else {
-                    self.selected_ids.clear();
-                    self.selected_ids.insert(id.clone());
-                }
-                self.primary_selected_id = Some(id.clone());
-                self.list_revision = self.list_revision.wrapping_add(1);
-                if let Some(app) = self.apps.iter().find(|a| a.id == id) {
-                    let sel_kb: u64 = self.selected_apps().iter().map(|a| a.estimated_size_kb).sum();
-                    self.status_note = format!(
-                        "{} selected ({}) · {} [{}]",
-                        self.selected_ids.len(),
-                        format_kb(sel_kb),
-                        app.display_name,
-                        app.uninstaller_kind.display_name()
-                    );
-                }
+                self.apply_app_selection(&id, toggle);
+            }
+            Message::SelectFromTreemap { id, toggle } => {
+                self.apply_app_selection(&id, toggle);
+                self.scroll_to_app_in_table(&id);
             }
             Message::SelectAll => {
                 self.selected_ids = self
@@ -928,12 +978,9 @@ impl BulkUninstallerApp {
                 }
             }
             Message::SelectMatchedTargetApp(app_id) => {
-                self.selected_ids.clear();
-                self.selected_ids.insert(app_id.clone());
-                self.primary_selected_id = Some(app_id);
+                self.apply_app_selection(&app_id, false);
                 self.dialog = ActiveDialog::None;
-                self.list_revision = self.list_revision.wrapping_add(1);
-                self.status_note = "Selected targeted application in list.".to_string();
+                self.scroll_to_app_in_table(&app_id);
             }
             Message::UninstallTargetResult => {
                 match self.target_state.match_result.clone() {

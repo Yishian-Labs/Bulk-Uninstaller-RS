@@ -236,10 +236,16 @@ pub fn build_table_and_treemap(
                         .rows([GridLength::Auto, GridLength::STAR])
                         .children((
                             table_header.grid_row(0),
-                            ScrollViewer::new()
+                            ScrollView::new()
                                 .grid_row(1)
-                                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Disabled)
-                                .vertical_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                                .element_ref(&app.table_scroll_ref)
+                                .content_orientation(ScrollingContentOrientation::Vertical)
+                                .horizontal_scroll_bar_visibility(
+                                    ScrollingScrollBarVisibility::Hidden,
+                                )
+                                .vertical_scroll_bar_visibility(
+                                    ScrollingScrollBarVisibility::Auto,
+                                )
                                 .content(ItemsRepeater::new().virtual_source(virtual_rows)),
                         )),
                 ),
@@ -400,7 +406,7 @@ fn build_treemap_card(
                 .opacity_transition(Duration::from_millis(160))
                 .on_pointer_pressed(move |ev: PointerEventInfo| {
                     if ev.is_left_button_pressed {
-                        let _ = s_click.send(Message::SelectApp {
+                        let _ = s_click.send(Message::SelectFromTreemap {
                             id: id_click.clone(),
                             toggle: ev.modifiers.contains(InputModifiers::CONTROL),
                         });
