@@ -40,7 +40,7 @@ pub fn build_startup_page(
     render_entries_page(
         app,
         context,
-        tr(app.settings.language, "Startup Manager", "Administrador de Inicio"),
+        tr(app.settings.effective_lang(), "Startup Manager", "Administrador de Inicio"),
         total,
         enabled_count,
         disabled_count,
@@ -83,7 +83,7 @@ pub fn build_services_page(
     render_entries_page(
         app,
         context,
-        tr(app.settings.language, "Windows Services", "Servicios de Windows"),
+        tr(app.settings.effective_lang(), "Windows Services", "Servicios de Windows"),
         total,
         enabled_count,
         disabled_count,
@@ -125,7 +125,7 @@ pub fn build_tasks_page(
     render_entries_page(
         app,
         context,
-        tr(app.settings.language, "Scheduled Tasks", "Tareas Programadas"),
+        tr(app.settings.effective_lang(), "Scheduled Tasks", "Tareas Programadas"),
         total,
         enabled_count,
         disabled_count,
@@ -168,7 +168,7 @@ pub fn build_bho_page(
         app,
         context,
         tr(
-            app.settings.language,
+            app.settings.effective_lang(),
             "Browser Extensions (BHO)",
             "Extensiones de Navegador",
         ),
@@ -389,7 +389,7 @@ fn render_entries_page(
     loading_msg: &str,
     empty_msg: &str,
 ) -> View {
-    let lang = app.settings.language;
+    let lang = app.settings.effective_lang();
     let shown_count = snapshot.len();
     let header = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])

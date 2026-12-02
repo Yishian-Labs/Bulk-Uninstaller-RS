@@ -1079,6 +1079,39 @@ impl RowCategoryColor {
         }
     }
 
+    /// Returns `(row_bg_argb, left_accent_argb)` calibrated for dark or light mode.
+    /// Light mode preserves original BCUninstaller pastel row fills (`#CCFFCC`, `#BBDDFF`, etc.).
+    pub const fn row_fill_and_accent(
+        self,
+        is_dark: bool,
+        colorblind: bool,
+    ) -> Option<((u8, u8, u8, u8), (u8, u8, u8, u8))> {
+        if is_dark {
+            self.dark_row_fill_and_accent(colorblind)
+        } else if let Some((_, r, g, b)) = self.argb(colorblind, 230) {
+            Some(((235, r, g, b), (255, r, g, b)))
+        } else {
+            None
+        }
+    }
+
+    /// Returns the solid swatch / treemap fill color matching the active theme legend.
+    pub const fn legend_and_treemap_argb(
+        self,
+        is_dark: bool,
+        colorblind: bool,
+        alpha: u8,
+    ) -> Option<(u8, u8, u8, u8)> {
+        if is_dark {
+            match self.dark_row_fill_and_accent(colorblind) {
+                Some((_, (_, r, g, b))) => Some((alpha, r, g, b)),
+                None => None,
+            }
+        } else {
+            self.argb(colorblind, alpha)
+        }
+    }
+
     /// Returns `(row_bg_argb, left_accent_argb)` calibrated for crisp legibility over dark Mica.
     pub const fn dark_row_fill_and_accent(
         self,

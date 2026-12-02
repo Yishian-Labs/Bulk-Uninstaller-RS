@@ -10,7 +10,7 @@ mod state;
 mod table_view;
 mod wheel_hook;
 
-use bcu_core::{format_kb, AppSettings, UninstallList};
+use bcu_core::{format_kb, AppSettings, ThemePreference, UninstallList};
 use dialogs::attach_active_dialog;
 use leftovers_page::build_leftovers_page;
 use menus::{build_command_bar, build_menu_bar};
@@ -50,9 +50,15 @@ impl Component for BulkUninstallerApp {
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
+        let win_theme = match self.settings.theme {
+            ThemePreference::System => WindowTheme::System,
+            ThemePreference::Light => WindowTheme::Light,
+            ThemePreference::Dark => WindowTheme::Dark,
+        };
         context.window_visuals(
             WindowVisuals::new()
                 .backdrop(SystemBackdrop::Mica)
+                .theme(win_theme)
                 .client_size(1440.0, 860.0)
                 .constraints(WindowConstraints {
                     min_width: Some(980.0),
@@ -62,6 +68,7 @@ impl Component for BulkUninstallerApp {
                 }),
         );
         context.on_window_size(context.callback(Message::WindowResized));
+        context.on_color_scheme(context.callback(Message::SystemColorSchemeChanged));
 
         let page_content: View = match self.section {
             NavSection::Applications => self.view_applications_page(context),

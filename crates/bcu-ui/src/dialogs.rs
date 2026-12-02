@@ -1081,15 +1081,32 @@ pub fn attach_active_dialog(
         }
         ActiveDialog::FirstStart => {
             let step = app.first_start_step.min(5);
-            let lang = app.settings.language;
+            let lang = app.settings.effective_lang();
             let step_titles = [
                 bcu_core::tr(lang, "1/6 — Welcome & Language", "1/6 — Bienvenida e Idioma"),
-                bcu_core::tr(lang, "2/6 — Appearance & Layout", "2/6 — Apariencia y Diseño"),
+                bcu_core::tr(lang, "2/6 — Appearance & Theme", "2/6 — Apariencia y Tema"),
                 bcu_core::tr(lang, "3/6 — Detection Sources", "3/6 — Fuentes de Detección"),
                 bcu_core::tr(lang, "4/6 — Verification & Performance", "4/6 — Verificación y Rendimiento"),
                 bcu_core::tr(lang, "5/6 — Uninstallation & Restore Points", "5/6 — Desinstalación y Respaldos"),
                 bcu_core::tr(lang, "6/6 — Ready to Go!", "6/6 — ¡Listo para usar!"),
             ];
+            let lang_items: Vec<Rc<str>> = bcu_core::BCU_LANGUAGES
+                .iter()
+                .map(|(_, l)| Rc::from(*l))
+                .collect();
+            let lang_idx = bcu_core::BCU_LANGUAGES
+                .iter()
+                .position(|(c, _)| c.eq_ignore_ascii_case(&app.settings.language_code))
+                .unwrap_or(0);
+            let theme_items: Vec<Rc<str>> = bcu_core::ThemePreference::ALL
+                .iter()
+                .map(|t| Rc::from(t.label(lang)))
+                .collect();
+            let theme_idx = bcu_core::ThemePreference::ALL
+                .iter()
+                .position(|&t| t == app.settings.theme)
+                .unwrap_or(0);
+
             let body: View = match step {
                 0 => StackPanel::new()
                     .spacing(10.0)
@@ -1097,26 +1114,38 @@ pub fn attach_active_dialog(
                         TextBlock::new()
                             .text(bcu_core::tr(
                                 lang,
-                                "Welcome to Bulk-Uninstaller-RS! Configure your language and basic preferences.",
-                                "¡Bienvenido a Bulk-Uninstaller-RS! Elige tu idioma y preferencias iniciales.",
+                                "Welcome to Bulk-Uninstaller-RS! Choose your language (System or any of the 23 BCU locales).",
+                                "¡Bienvenido a Bulk-Uninstaller-RS! Elige tu idioma (Sistema o cualquiera de los 23 idiomas de BCU).",
                             ))
                             .text_wrapping(TextWrapping::Wrap),
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .spacing(8.0)
-                            .children((
-                                Button::new()
-                                    .content(if lang == bcu_core::UiLang::En { "✓ English" } else { "English" })
-                                    .on_click(context.message(Message::UpdateSetting(crate::state::SettingOp::SetLanguage(bcu_core::UiLang::En)))),
-                                Button::new()
-                                    .content(if lang == bcu_core::UiLang::Es { "✓ Español" } else { "Español" })
-                                    .on_click(context.message(Message::UpdateSetting(crate::state::SettingOp::SetLanguage(bcu_core::UiLang::Es)))),
-                            )),
+                        ComboBox::new()
+                            .min_width(280.0)
+                            .items_source(lang_items)
+                            .selected_index(lang_idx)
+                            .on_selection_changed(context.callback(|idx: Option<usize>| {
+                                let code = bcu_core::BCU_LANGUAGES
+                                    .get(idx.unwrap_or(0))
+                                    .map(|(c, _)| (*c).to_string())
+                                    .unwrap_or_default();
+                                Message::UpdateSetting(crate::state::SettingOp::SetLanguageCode(code))
+                            })),
                     ))
                     .into(),
                 1 => StackPanel::new()
                     .spacing(6.0)
                     .children((
+                        TextBlock::new().text(bcu_core::tr(lang, "Theme:", "Tema:")),
+                        ComboBox::new()
+                            .min_width(260.0)
+                            .items_source(theme_items)
+                            .selected_index(theme_idx)
+                            .on_selection_changed(context.callback(|idx: Option<usize>| {
+                                let chosen = bcu_core::ThemePreference::ALL
+                                    .get(idx.unwrap_or(0))
+                                    .copied()
+                                    .unwrap_or(bcu_core::ThemePreference::System);
+                                Message::UpdateSetting(crate::state::SettingOp::SetTheme(chosen))
+                            })),
                         CheckBox::new()
                             .content("Show Disk Footprint Treemap")
                             .is_checked(app.show_treemap)

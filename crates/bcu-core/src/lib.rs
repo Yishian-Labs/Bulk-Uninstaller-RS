@@ -14,7 +14,10 @@ pub mod uninstaller;
 pub mod win32;
 
 pub use cache::CertificateCache;
-pub use config::{tr, AppSettings, UiLang};
+pub use config::{
+    system_prefers_dark_mode, tr, AppSettings, DoubleClickAction, ThemePreference, UiLang,
+    YesNoAsk, BCU_LANGUAGES,
+};
 pub use discovery::{
     discover_installed_apps, discover_installed_apps_progressive,
     discover_installed_apps_with_startups,

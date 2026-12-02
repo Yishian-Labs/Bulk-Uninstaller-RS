@@ -89,6 +89,7 @@ pub fn build_table_and_treemap(
     let use_checkboxes = app.use_checkboxes;
     let advanced_mode = app.advanced_mode;
     let colorblind = app.colorblind;
+    let is_dark = app.is_dark_theme();
     let highlight_special = app.highlight_special;
     let test_invalid = app.test_invalid;
     let test_certificates = app.test_certificates;
@@ -122,7 +123,7 @@ pub fn build_table_and_treemap(
                         test_invalid,
                         test_certificates,
                     );
-                    match cat.dark_row_fill_and_accent(colorblind) {
+                    match cat.row_fill_and_accent(is_dark, colorblind) {
                         Some(((ba, br, bg_c, bb), (aa, ar, ag, ab))) => (
                             Color::argb(ba, br, bg_c, bb).into(),
                             Color::argb(aa, ar, ag, ab).into(),
@@ -303,12 +304,12 @@ fn build_color_legend(
         ("Store App", RowCategoryColor::StoreApp),
     ];
 
+    let is_dark = app.is_dark_theme();
     let swatches: Vec<View> = items
         .into_iter()
         .map(|(label, cat)| {
             let (a, r, g, b) = cat
-                .dark_row_fill_and_accent(app.colorblind)
-                .map(|(_, acc)| acc)
+                .legend_and_treemap_argb(is_dark, app.colorblind, 245)
                 .unwrap_or((220, 128, 128, 128));
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
@@ -364,12 +365,15 @@ fn build_treemap_card(
     apps_snapshot: &[AppEntry],
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> Border {
-    let sidebar_w = if app.show_sidebar { 310.0 } else { 0.0 };
-    let treemap_w = (app.window_size.width - sidebar_w - 110.0).max(360.0);
+    let sidebar_w = if app.show_sidebar { 305.0 } else { 0.0 };
+    let treemap_w = (app.window_size.width - sidebar_w - 94.0).max(360.0);
     let treemap_h = 120.0;
+    let is_dark = app.is_dark_theme();
     let cache_key = (
         app.filter_revision,
         app.treemap_log_scale,
+        is_dark,
+        app.colorblind,
         treemap_w.round() as i32,
         treemap_h as i32,
     );

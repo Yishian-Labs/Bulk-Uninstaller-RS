@@ -3,10 +3,11 @@
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
     discover_installed_apps_progressive, export_batch_script, export_store_ps1,
-    format_clipboard_template, format_kb, sort_app_indices, win32, AppEntry, AppField,
-    AppSettings, BasicFilterState, CertificateCache, ComparisonMethod, ConfidenceLevel,
-    DiscoveryConfig, Filter, FilterCondition, FilterPreset, RowCategoryColor, SortColumn,
-    TreemapRect, UiLang, UninstallList, UninstallerType,
+    format_clipboard_template, format_kb, sort_app_indices, system_prefers_dark_mode, win32,
+    AppEntry, AppField, AppSettings, BasicFilterState, CertificateCache, ComparisonMethod,
+    ConfidenceLevel, DiscoveryConfig, DoubleClickAction, Filter, FilterCondition, FilterPreset,
+    RowCategoryColor, SortColumn, ThemePreference, TreemapRect, UninstallList, UninstallerType,
+    YesNoAsk,
 };
 use bcu_core::junk::{
     delete_junk_nodes, export_junk_reg_backup, JunkCleanupReport, JunkManager, JunkNode,
@@ -32,7 +33,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_reactor::{
-    Color, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
+    Color, ColorScheme, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
     ScrollViewMetrics, WindowSize,
 };
 
@@ -135,9 +136,14 @@ impl TaskStateFilter {
 
 #[derive(Clone, Debug)]
 pub enum SettingOp {
-    SetLanguage(UiLang),
+    SetLanguageCode(String),
+    SetTheme(ThemePreference),
     ConfirmUninstall(bool),
+    AskRemoveLoudItems(bool),
+    AutoLoadDefaultList(bool),
     SingleInstance(bool),
+    UseGroups(bool),
+    DoubleClick(DoubleClickAction),
     ScanRegistry(bool),
     ScanDrives(bool),
     ScanPredefined(bool),
@@ -151,17 +157,32 @@ pub enum SettingOp {
     ScanWinGet(bool),
     FoldersAutoDetect(bool),
     FoldersRemovable(bool),
+    CustomProgramDirs(String),
     ComputeSizes(bool),
     ExtractIcons(bool),
     CacheCerts(bool),
+    CacheAppInfo(bool),
     QuietAutomatization(bool),
     QuietKillStuck(bool),
+    QuietRetryFailedOnce(bool),
+    QuietAutoKillStuck(bool),
     PreferQuietDefault(bool),
+    UninstallConcurrency(bool),
     MaxConcurrent(usize),
     OneLoudLimit(bool),
+    DisableManualCollisionProtection(bool),
+    IntelligentUninstallerSorting(bool),
+    PreventShutdown(bool),
+    SimulateUninstall(bool),
     RestoreMode(RestorePointsMode),
+    ExternalEnable(bool),
+    ExternalPreCommands(String),
+    ExternalPostCommands(String),
     AutoJunkScan(bool),
+    RemoveJunkMode(YesNoAsk),
+    ShowAllBadJunk(bool),
     JunkMinConf(ConfidenceLevel),
+    BackupLeftoversMode(YesNoAsk),
     CreateRegBackups(bool),
     LocalRatings(bool),
     ClearCertCache,
@@ -330,7 +351,8 @@ pub enum Message {
     OpenStartupLoc(String),
     DeleteStartupEntry(String),
 
-    // Phase 5: Settings, Setup Wizard & i18n
+    // Phase 5: Settings, Setup Wizard, Theme & i18n
+    SystemColorSchemeChanged(ColorScheme),
     SettingsTabChanged(usize),
     UpdateSetting(SettingOp),
     OpenFirstStartWizard,
@@ -356,7 +378,7 @@ pub enum Message {
 }
 
 pub struct TreemapCache {
-    pub key: (u64, bool, i32, i32),
+    pub key: (u64, bool, bool, bool, i32, i32),
     pub rects: Vec<TreemapRect>,
 }
 
@@ -450,6 +472,7 @@ pub struct BulkUninstallerApp {
     pub settings: AppSettings,
     pub settings_tab: usize,
     pub first_start_step: usize,
+    pub system_is_dark: bool,
 
     pub status_note: String,
     pub window_size: WindowSize,
@@ -567,6 +590,7 @@ impl BulkUninstallerApp {
             settings,
             settings_tab: 0,
             first_start_step: 0,
+            system_is_dark: system_prefers_dark_mode(),
             status_note: "Scanning Windows applications...".to_string(),
             window_size: WindowSize {
                 width: 1440.0,
@@ -831,6 +855,14 @@ impl BulkUninstallerApp {
         Vec::new()
     }
 
+    pub fn is_dark_theme(&self) -> bool {
+        match self.settings.theme {
+            ThemePreference::Light => false,
+            ThemePreference::Dark => true,
+            ThemePreference::System => self.system_is_dark,
+        }
+    }
+
     pub fn treemap_fill(&self, app: &AppEntry, is_selected: bool) -> Color {
         if is_selected {
             return Color::argb(255, 30, 144, 255);
@@ -841,7 +873,8 @@ impl BulkUninstallerApp {
             self.test_invalid,
             self.test_certificates,
         );
-        match cat.argb(self.colorblind, 240) {
+        let is_dark = self.is_dark_theme();
+        match cat.legend_and_treemap_argb(is_dark, self.colorblind, 240) {
             Some((a, r, g, b)) => Color::argb(a, r, g, b),
             None => Color::argb(240, 118, 152, 198),
         }
@@ -1174,8 +1207,16 @@ impl BulkUninstallerApp {
                     self.recompute_filtered();
                 }
             }
-            Message::ToggleLegend(v) => self.show_legend = v,
-            Message::ToggleLogTreemap(v) => self.treemap_log_scale = v,
+            Message::ToggleLegend(v) => {
+                self.show_legend = v;
+                self.settings.show_legend = v;
+                let _ = self.settings.save();
+            }
+            Message::ToggleLogTreemap(v) => {
+                self.treemap_log_scale = v;
+                self.settings.treemap_log_scale = v;
+                let _ = self.settings.save();
+            }
             Message::ExportSelectedJson => {
                 let sel = self.effective_selected_apps(None);
                 if sel.is_empty() {
@@ -1965,7 +2006,12 @@ impl BulkUninstallerApp {
                 }
             }
 
-            // Phase 5: Settings, Setup Wizard & i18n
+            // Phase 5: Settings, Setup Wizard, Theme & i18n
+            Message::SystemColorSchemeChanged(scheme) => {
+                self.system_is_dark = scheme == ColorScheme::Dark;
+                self.list_revision = self.list_revision.wrapping_add(1);
+                self.filter_revision = self.filter_revision.wrapping_add(1);
+            }
             Message::SettingsTabChanged(idx) => {
                 self.settings_tab = idx.min(6);
             }
@@ -1990,9 +2036,18 @@ impl BulkUninstallerApp {
 
     fn apply_setting_op(&mut self, op: SettingOp) {
         match op {
-            SettingOp::SetLanguage(l) => self.settings.language = l,
+            SettingOp::SetLanguageCode(code) => self.settings.language_code = code,
+            SettingOp::SetTheme(t) => {
+                self.settings.theme = t;
+                self.list_revision = self.list_revision.wrapping_add(1);
+                self.filter_revision = self.filter_revision.wrapping_add(1);
+            }
             SettingOp::ConfirmUninstall(v) => self.settings.confirm_before_uninstall = v,
+            SettingOp::AskRemoveLoudItems(v) => self.settings.ask_remove_loud_items = v,
+            SettingOp::AutoLoadDefaultList(v) => self.settings.auto_load_default_list = v,
             SettingOp::SingleInstance(v) => self.settings.single_instance = v,
+            SettingOp::UseGroups(v) => self.settings.use_groups = v,
+            SettingOp::DoubleClick(a) => self.settings.double_click_action = a,
             SettingOp::ScanRegistry(v) => self.settings.discovery.scan_registry = v,
             SettingOp::ScanDrives(v) => self.settings.discovery.scan_drives = v,
             SettingOp::ScanPredefined(v) => self.settings.discovery.scan_predefined = v,
@@ -2015,19 +2070,45 @@ impl BulkUninstallerApp {
             }
             SettingOp::FoldersAutoDetect(v) => self.settings.discovery.folders_auto_detect = v,
             SettingOp::FoldersRemovable(v) => self.settings.discovery.folders_scan_removable = v,
+            SettingOp::CustomProgramDirs(raw) => {
+                self.settings.discovery.custom_program_dirs = raw
+                    .lines()
+                    .map(|l| l.trim().trim_matches('"').trim())
+                    .filter(|l| !l.is_empty())
+                    .map(PathBuf::from)
+                    .collect();
+            }
             SettingOp::ComputeSizes(v) => self.settings.discovery.compute_sizes = v,
             SettingOp::ExtractIcons(v) => self.settings.discovery.extract_icons = v,
             SettingOp::CacheCerts(v) => self.settings.discovery.cache_certificates = v,
+            SettingOp::CacheAppInfo(v) => self.settings.cache_app_info = v,
             SettingOp::QuietAutomatization(v) => self.settings.discovery.quiet_automatization = v,
             SettingOp::QuietKillStuck(v) => {
                 self.settings.discovery.quiet_automatization_kill_stuck = v;
             }
+            SettingOp::QuietRetryFailedOnce(v) => self.settings.quiet_retry_failed_once = v,
+            SettingOp::QuietAutoKillStuck(v) => self.settings.quiet_auto_kill_stuck = v,
             SettingOp::PreferQuietDefault(v) => self.settings.prefer_quiet = v,
+            SettingOp::UninstallConcurrency(v) => self.settings.uninstall_concurrency = v,
             SettingOp::MaxConcurrent(n) => self.settings.max_concurrent_uninstalls = n.clamp(1, 10),
             SettingOp::OneLoudLimit(v) => self.settings.one_loud_limit = v,
+            SettingOp::DisableManualCollisionProtection(v) => {
+                self.settings.disable_manual_collision_protection = v;
+            }
+            SettingOp::IntelligentUninstallerSorting(v) => {
+                self.settings.intelligent_uninstaller_sorting = v;
+            }
+            SettingOp::PreventShutdown(v) => self.settings.prevent_shutdown = v,
+            SettingOp::SimulateUninstall(v) => self.settings.simulate_uninstall = v,
             SettingOp::RestoreMode(m) => self.settings.restore_points_mode = m,
+            SettingOp::ExternalEnable(v) => self.settings.external_enable = v,
+            SettingOp::ExternalPreCommands(s) => self.settings.external_pre_commands = s,
+            SettingOp::ExternalPostCommands(s) => self.settings.external_post_commands = s,
             SettingOp::AutoJunkScan(v) => self.settings.auto_scan_junk_after_uninstall = v,
+            SettingOp::RemoveJunkMode(m) => self.settings.remove_junk_mode = m,
+            SettingOp::ShowAllBadJunk(v) => self.settings.show_all_bad_junk = v,
             SettingOp::JunkMinConf(c) => self.settings.junk_min_confidence = c,
+            SettingOp::BackupLeftoversMode(m) => self.settings.backup_leftovers_mode = m,
             SettingOp::CreateRegBackups(v) => self.settings.create_reg_backups = v,
             SettingOp::LocalRatings(v) => self.settings.local_ratings_enabled = v,
             SettingOp::ClearCertCache => {
@@ -2071,7 +2152,16 @@ impl BulkUninstallerApp {
             return;
         }
         let mut settings = UninstallationSettings::default();
-        settings.prefer_quiet = quiet;
+        settings.prefer_quiet = quiet || self.settings.prefer_quiet;
+        settings.simulate = self.settings.simulate_uninstall;
+        settings.max_concurrent = if self.settings.uninstall_concurrency {
+            self.settings.max_concurrent_uninstalls.clamp(1, 10)
+        } else {
+            1
+        };
+        settings.one_loud_limit = self.settings.one_loud_limit;
+        settings.intelligent_sorting = self.settings.intelligent_uninstaller_sorting;
+        settings.restore_points_mode = self.settings.restore_points_mode;
         let auto_avail = settings.automatizer_exe.is_some();
 
         let sel_ids: HashSet<String> = selected.iter().map(|a| a.id.clone()).collect();
