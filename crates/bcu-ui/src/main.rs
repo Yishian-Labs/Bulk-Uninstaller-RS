@@ -38,7 +38,7 @@ impl Component for BulkUninstallerApp {
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
         context.window_visuals(
             WindowVisuals::new()
-                .backdrop(SystemBackdrop::Mica)
+                .backdrop(SystemBackdrop::None)
                 .client_size(1440.0, 860.0)
                 .constraints(WindowConstraints {
                     min_width: Some(980.0),

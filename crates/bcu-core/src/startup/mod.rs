@@ -78,46 +78,50 @@ pub struct StartupEntryItem {
 }
 
 pub fn discover_fast_startups() -> Vec<StartupEntryItem> {
-    let mut normal = Vec::new();
-    let mut bhos = Vec::new();
-    let mut services = Vec::new();
-    rayon::scope(|s| {
-        s.spawn(|_| normal = discover_normal_startups());
-        s.spawn(|_| bhos = discover_bho_entries());
-        s.spawn(|_| services = discover_windows_services());
-    });
-    let mut all = Vec::with_capacity(normal.len() + bhos.len() + services.len());
-    all.extend(normal);
-    all.extend(bhos);
-    all.extend(services);
-    all
+    crate::win32::run_low_priority_rayon(|| {
+        let mut normal = Vec::new();
+        let mut bhos = Vec::new();
+        let mut services = Vec::new();
+        rayon::scope(|s| {
+            s.spawn(|_| normal = discover_normal_startups());
+            s.spawn(|_| bhos = discover_bho_entries());
+            s.spawn(|_| services = discover_windows_services());
+        });
+        let mut all = Vec::with_capacity(normal.len() + bhos.len() + services.len());
+        all.extend(normal);
+        all.extend(bhos);
+        all.extend(services);
+        all
+    })
 }
 
 pub fn discover_all_startups() -> Vec<StartupEntryItem> {
-    let mut normal = Vec::new();
-    let mut tasks = Vec::new();
-    let mut bhos = Vec::new();
-    let mut services = Vec::new();
+    crate::win32::run_low_priority_rayon(|| {
+        let mut normal = Vec::new();
+        let mut tasks = Vec::new();
+        let mut bhos = Vec::new();
+        let mut services = Vec::new();
 
-    rayon::scope(|s| {
-        s.spawn(|_| normal = discover_normal_startups());
-        s.spawn(|_| tasks = discover_scheduled_tasks());
-        s.spawn(|_| bhos = discover_bho_entries());
-        s.spawn(|_| services = discover_windows_services());
-    });
+        rayon::scope(|s| {
+            s.spawn(|_| normal = discover_normal_startups());
+            s.spawn(|_| tasks = discover_scheduled_tasks());
+            s.spawn(|_| bhos = discover_bho_entries());
+            s.spawn(|_| services = discover_windows_services());
+        });
 
-    let mut all = Vec::with_capacity(normal.len() + tasks.len() + bhos.len() + services.len());
-    all.extend(normal);
-    all.extend(tasks);
-    all.extend(bhos);
-    all.extend(services);
+        let mut all = Vec::with_capacity(normal.len() + tasks.len() + bhos.len() + services.len());
+        all.extend(normal);
+        all.extend(tasks);
+        all.extend(bhos);
+        all.extend(services);
 
-    all.sort_by(|a, b| {
-        a.program_name
-            .to_ascii_lowercase()
-            .cmp(&b.program_name.to_ascii_lowercase())
-    });
-    all
+        all.sort_by(|a, b| {
+            a.program_name
+                .to_ascii_lowercase()
+                .cmp(&b.program_name.to_ascii_lowercase())
+        });
+        all
+    })
 }
 
 struct RunPoint {

@@ -1,4 +1,4 @@
-//! Separated native WinUI 3 pages for:
+//! Virtualized native WinUI 3 pages for:
 //! - Startup Manager (`NavSection::Startup` — Run/RunOnce, Startup Folders, Scheduled Tasks, BHO)
 //! - Windows Services (`NavSection::Services` — SCM Services)
 
@@ -17,10 +17,11 @@ pub fn build_startup_page(
         .iter()
         .filter(|item| item.kind != StartupKind::WindowsService)
         .collect();
-    let filtered: Vec<&StartupEntryItem> = base
+    let filtered: Vec<StartupEntryItem> = base
         .iter()
         .copied()
         .filter(|item| app.startup_kind_filter.matches(item.kind) && matches_query(item, &q))
+        .cloned()
         .collect();
 
     let chips: Vec<View> = [
@@ -42,9 +43,10 @@ pub fn build_startup_page(
     render_entries_page(
         app,
         context,
+        false,
         "Startup Manager",
         &base,
-        &filtered,
+        filtered,
         &app.startup_search,
         "Search Run keys, Startup folders, Scheduled Tasks, BHOs, or linked apps...",
         context.callback(|s: Rc<str>| Message::StartupSearchChanged(s.to_string())),
@@ -64,10 +66,11 @@ pub fn build_services_page(
         .iter()
         .filter(|item| item.kind == StartupKind::WindowsService)
         .collect();
-    let filtered: Vec<&StartupEntryItem> = base
+    let filtered: Vec<StartupEntryItem> = base
         .iter()
         .copied()
         .filter(|item| app.service_filter.matches(item) && matches_query(item, &q))
+        .cloned()
         .collect();
 
     let chips: Vec<View> = [
@@ -89,9 +92,10 @@ pub fn build_services_page(
     render_entries_page(
         app,
         context,
+        true,
         "Windows Services",
         &base,
-        &filtered,
+        filtered,
         &app.service_search,
         "Search Windows service names, executables, or linked apps...",
         context.callback(|s: Rc<str>| Message::ServiceSearchChanged(s.to_string())),
@@ -135,9 +139,10 @@ fn chip_button(label: &str, active: bool, on_click: Callback<()>) -> View {
 fn render_entries_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
+    is_services: bool,
     title: &str,
     base: &[&StartupEntryItem],
-    filtered: &[&StartupEntryItem],
+    filtered: Vec<StartupEntryItem>,
     search_value: &str,
     search_placeholder: &str,
     on_search: Callback<Rc<str>>,
@@ -231,184 +236,223 @@ fn render_entries_page(
             )
             .into()
     } else {
-        let row_views: Vec<View> = filtered
-            .iter()
-            .copied()
-            .take(350)
-            .map(|entry| {
-                let is_selected = app.startup_selected_id.as_deref() == Some(entry.id.as_str());
-                let row_bg = if is_selected {
-                    Color::argb(45, 31, 111, 235)
-                } else if entry.disabled {
-                    Color::argb(14, 148, 163, 184)
-                } else if entry.is_protected {
-                    Color::argb(24, 234, 179, 8)
-                } else {
-                    Color::argb(22, 255, 255, 255)
-                };
+        let items_rc = Rc::new(filtered);
+        let selected_id = app.startup_selected_id.clone();
+        let sender = context.sender();
+        let rev = (app.startup_list_revision << 1) | u64::from(is_services);
 
-                let mut pills: Vec<View> = vec![
-                    Border::new()
-                        .padding(Thickness::xy(7.0, 2.0))
-                        .corner_radius(CornerRadius::uniform(4.0))
-                        .background(Color::argb(55, 31, 111, 235))
-                        .content(TextBlock::new().text(entry.kind.label()).font_size(11.0))
-                        .into(),
-                ];
-
-                if entry.all_users {
-                    pills.push(
-                        Border::new()
-                            .padding(Thickness::xy(6.0, 2.0))
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(Color::argb(45, 139, 92, 246))
-                            .content(TextBlock::new().text("All Users").font_size(11.0))
-                            .into(),
-                    );
-                }
-                if entry.disabled {
-                    pills.push(
-                        Border::new()
-                            .padding(Thickness::xy(6.0, 2.0))
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(Color::argb(65, 148, 163, 184))
-                            .content(TextBlock::new().text("Disabled").font_size(11.0))
-                            .into(),
-                    );
-                }
-                if entry.kind == StartupKind::WindowsService {
-                    let (svc_bg, svc_txt) = if entry.service_running {
-                        (Color::argb(70, 46, 160, 67), "Running")
+        let vsrc = VirtualSource::new(
+            rev,
+            items_rc.len(),
+            {
+                let snap = Rc::clone(&items_rc);
+                move |idx| Key::from(snap[idx].id.as_str())
+            },
+            {
+                let snap = Rc::clone(&items_rc);
+                move |idx| {
+                    let entry = &snap[idx];
+                    let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
+                    let row_bg = if is_selected {
+                        Color::argb(45, 31, 111, 235)
+                    } else if entry.disabled {
+                        Color::argb(14, 148, 163, 184)
+                    } else if entry.is_protected {
+                        Color::argb(24, 234, 179, 8)
                     } else {
-                        (Color::argb(45, 148, 163, 184), "Stopped")
+                        Color::argb(22, 255, 255, 255)
                     };
-                    pills.push(
-                        Border::new()
-                            .padding(Thickness::xy(6.0, 2.0))
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(svc_bg)
-                            .content(TextBlock::new().text(svc_txt).font_size(11.0))
-                            .into(),
-                    );
-                }
-                if entry.is_protected {
-                    pills.push(
-                        Border::new()
-                            .padding(Thickness::xy(6.0, 2.0))
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(Color::argb(70, 234, 179, 8))
-                            .content(TextBlock::new().text("Protected").font_size(11.0))
-                            .into(),
-                    );
-                }
-                if let Some(parent_name) = entry.parent_app_name.as_deref() {
-                    pills.push(
-                        Border::new()
-                            .padding(Thickness::xy(6.0, 2.0))
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(Color::argb(65, 46, 160, 67))
-                            .content(
-                                TextBlock::new()
-                                    .text(format!("App: {parent_name}"))
-                                    .font_size(11.0),
-                            )
-                            .into(),
-                    );
-                }
 
-                let mut buttons: Vec<View> = Vec::new();
-                if entry.kind != StartupKind::BrowserHelper {
-                    buttons.push(
-                        Button::new()
-                            .content(if entry.disabled { "Enable" } else { "Disable" })
-                            .on_click(context.message(Message::ToggleStartupEnabled(entry.id.clone())))
+                    let mut pills: Vec<View> = vec![
+                        Border::new()
+                            .padding(Thickness::xy(7.0, 2.0))
+                            .corner_radius(CornerRadius::uniform(4.0))
+                            .background(Color::argb(55, 31, 111, 235))
+                            .content(TextBlock::new().text(entry.kind.label()).font_size(11.0))
                             .into(),
-                    );
-                }
-                if entry.kind == StartupKind::WindowsService {
-                    if let Some(svc_name) = entry.service_name.as_ref() {
-                        buttons.push(
-                            Button::new()
-                                .content(if entry.service_running { "Stop" } else { "Start" })
-                                .on_click(context.message(Message::ToggleServiceRunning {
-                                    service_name: svc_name.clone(),
-                                    start: !entry.service_running,
-                                }))
+                    ];
+
+                    if entry.all_users {
+                        pills.push(
+                            Border::new()
+                                .padding(Thickness::xy(6.0, 2.0))
+                                .corner_radius(CornerRadius::uniform(4.0))
+                                .background(Color::argb(45, 139, 92, 246))
+                                .content(TextBlock::new().text("All Users").font_size(11.0))
                                 .into(),
                         );
                     }
-                }
-                buttons.push(
-                    Button::new()
-                        .content("Locate")
-                        .on_click(context.message(Message::OpenStartupLoc(entry.id.clone())))
-                        .into(),
-                );
-                if !entry.is_protected {
-                    buttons.push(
-                        Button::new()
-                            .content("Delete")
-                            .on_click(context.message(Message::DeleteStartupEntry(entry.id.clone())))
-                            .into(),
-                    );
-                }
-
-                let title_row = StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
-                    .children(
-                        std::iter::once(
-                            TextBlock::new()
-                                .text(&entry.program_name)
-                                .font_size(14.0)
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .vertical_alignment(VerticalAlignment::Center)
+                    if entry.disabled {
+                        pills.push(
+                            Border::new()
+                                .padding(Thickness::xy(6.0, 2.0))
+                                .corner_radius(CornerRadius::uniform(4.0))
+                                .background(Color::argb(65, 148, 163, 184))
+                                .content(TextBlock::new().text("Disabled").font_size(11.0))
                                 .into(),
-                        )
-                        .chain(pills)
-                        .collect::<Vec<View>>(),
-                    );
+                        );
+                    }
+                    if entry.kind == StartupKind::WindowsService {
+                        let (svc_bg, svc_txt) = if entry.service_running {
+                            (Color::argb(70, 46, 160, 67), "Running")
+                        } else {
+                            (Color::argb(45, 148, 163, 184), "Stopped")
+                        };
+                        pills.push(
+                            Border::new()
+                                .padding(Thickness::xy(6.0, 2.0))
+                                .corner_radius(CornerRadius::uniform(4.0))
+                                .background(svc_bg)
+                                .content(TextBlock::new().text(svc_txt).font_size(11.0))
+                                .into(),
+                        );
+                    }
+                    if entry.is_protected {
+                        pills.push(
+                            Border::new()
+                                .padding(Thickness::xy(6.0, 2.0))
+                                .corner_radius(CornerRadius::uniform(4.0))
+                                .background(Color::argb(70, 234, 179, 8))
+                                .content(TextBlock::new().text("Protected").font_size(11.0))
+                                .into(),
+                        );
+                    }
+                    if let Some(parent_name) = entry.parent_app_name.as_deref() {
+                        pills.push(
+                            Border::new()
+                                .padding(Thickness::xy(6.0, 2.0))
+                                .corner_radius(CornerRadius::uniform(4.0))
+                                .background(Color::argb(65, 46, 160, 67))
+                                .content(
+                                    TextBlock::new()
+                                        .text(format!("App: {parent_name}"))
+                                        .font_size(11.0),
+                                )
+                                .into(),
+                        );
+                    }
 
-                let subtitle = if entry.command.is_empty() {
-                    entry.location_display.clone()
-                } else {
-                    format!("{}  •  {}", entry.location_display, entry.command)
-                };
+                    let mut buttons: Vec<View> = Vec::new();
+                    if entry.kind != StartupKind::BrowserHelper {
+                        let id_en = entry.id.clone();
+                        let s_en = sender.clone();
+                        buttons.push(
+                            Button::new()
+                                .content(if entry.disabled { "Enable" } else { "Disable" })
+                                .on_click(move || {
+                                    let _ = s_en.send(Message::ToggleStartupEnabled(id_en.clone()));
+                                })
+                                .into(),
+                        );
+                    }
+                    if entry.kind == StartupKind::WindowsService {
+                        if let Some(svc_name) = entry.service_name.as_ref() {
+                            let sn = svc_name.clone();
+                            let start_target = !entry.service_running;
+                            let s_svc = sender.clone();
+                            buttons.push(
+                                Button::new()
+                                    .content(if entry.service_running { "Stop" } else { "Start" })
+                                    .on_click(move || {
+                                        let _ = s_svc.send(Message::ToggleServiceRunning {
+                                            service_name: sn.clone(),
+                                            start: start_target,
+                                        });
+                                    })
+                                    .into(),
+                            );
+                        }
+                    }
+                    {
+                        let id_loc = entry.id.clone();
+                        let s_loc = sender.clone();
+                        buttons.push(
+                            Button::new()
+                                .content("Locate")
+                                .on_click(move || {
+                                    let _ = s_loc.send(Message::OpenStartupLoc(id_loc.clone()));
+                                })
+                                .into(),
+                        );
+                    }
+                    if !entry.is_protected {
+                        let id_del = entry.id.clone();
+                        let s_del = sender.clone();
+                        buttons.push(
+                            Button::new()
+                                .content("Delete")
+                                .on_click(move || {
+                                    let _ =
+                                        s_del.send(Message::DeleteStartupEntry(id_del.clone()));
+                                })
+                                .into(),
+                        );
+                    }
 
-                Border::new()
-                    .padding(Thickness::xy(10.0, 8.0))
-                    .corner_radius(CornerRadius::uniform(6.0))
-                    .background(row_bg)
-                    .content(
-                        Grid::new()
-                            .columns([GridLength::STAR, GridLength::Auto])
-                            .column_spacing(10.0)
-                            .children((
-                                StackPanel::new()
-                                    .grid_column(0)
-                                    .spacing(4.0)
-                                    .children((
-                                        title_row,
-                                        TextBlock::new()
-                                            .text(subtitle)
-                                            .font_size(12.0)
-                                            .foreground(Color::argb(185, 205, 205, 205))
-                                            .text_wrapping(TextWrapping::Wrap),
-                                    )),
-                                StackPanel::new()
-                                    .grid_column(1)
-                                    .orientation(Orientation::Horizontal)
-                                    .spacing(6.0)
+                    let title_row = StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .children(
+                            std::iter::once(
+                                TextBlock::new()
+                                    .text(&entry.program_name)
+                                    .font_size(13.5)
+                                    .font_weight(FontWeight::SEMI_BOLD)
+                                    .text_trimming(TextTrimming::CharacterEllipsis)
                                     .vertical_alignment(VerticalAlignment::Center)
-                                    .children(buttons),
-                            )),
-                    )
-                    .into()
-            })
-            .collect();
+                                    .into(),
+                            )
+                            .chain(pills)
+                            .collect::<Vec<View>>(),
+                        );
 
-        ScrollViewer::new()
-            .content(StackPanel::new().spacing(6.0).children(row_views))
+                    let subtitle = if entry.command.is_empty() {
+                        entry.location_display.clone()
+                    } else {
+                        format!("{}  •  {}", entry.location_display, entry.command)
+                    };
+
+                    Border::new()
+                        .height(56.0)
+                        .margin(Thickness::new(0.0, 0.0, 0.0, 5.0))
+                        .padding(Thickness::xy(10.0, 6.0))
+                        .corner_radius(CornerRadius::uniform(6.0))
+                        .background(row_bg)
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::STAR, GridLength::Auto])
+                                .column_spacing(10.0)
+                                .children((
+                                    StackPanel::new()
+                                        .grid_column(0)
+                                        .spacing(3.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children((
+                                            title_row,
+                                            TextBlock::new()
+                                                .text(&subtitle)
+                                                .font_size(12.0)
+                                                .foreground(Color::argb(185, 205, 205, 205))
+                                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                                .tooltip(subtitle),
+                                        )),
+                                    StackPanel::new()
+                                        .grid_column(1)
+                                        .orientation(Orientation::Horizontal)
+                                        .spacing(6.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .children(buttons),
+                                )),
+                        )
+                }
+            },
+        );
+
+        ScrollView::new()
+            .content_orientation(ScrollingContentOrientation::Vertical)
+            .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+            .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
+            .content(ItemsRepeater::new().virtual_source(vsrc))
             .into()
     };
 

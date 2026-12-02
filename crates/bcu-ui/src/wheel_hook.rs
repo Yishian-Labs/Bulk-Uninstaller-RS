@@ -46,8 +46,8 @@ unsafe extern "system" fn get_msg_proc(code: i32, w_param: WPARAM, l_param: LPAR
     if code == HC_ACTION as i32 && w_param == PM_REMOVE_FLAG && l_param != 0 {
         let msg = unsafe { &mut *(l_param as *mut MSG) };
         if msg.message == WM_MOUSEWHEEL
-            && TABLE_HOVERED.load(Ordering::Relaxed)
             && (msg.wParam & MK_CONTROL_FLAG) != 0
+            && TABLE_HOVERED.load(Ordering::Relaxed)
         {
             let delta = ((msg.wParam >> 16) as u16) as i16;
             if delta != 0 {

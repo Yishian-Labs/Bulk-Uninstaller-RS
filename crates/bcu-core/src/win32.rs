@@ -1540,3 +1540,42 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
         None
     }
 }
+
+/// Lowers the current worker thread priority below UI/compositor threads so background scans
+/// never cause window drag or input stutter.
+pub fn set_current_thread_below_normal() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+    };
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+}
+
+/// Runs a parallel Rayon closure on a bounded below-normal-priority thread pool
+/// (at most half the logical cores, clamped to `2..=6`), leaving CPU headroom for WinUI 3.
+pub fn run_low_priority_rayon<F, R>(f: F) -> R
+where
+    F: FnOnce() -> R + Send,
+    R: Send,
+{
+    static LOW_POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    let pool = LOW_POOL.get_or_init(|| {
+        let cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let workers = (cores / 2).clamp(2, 6);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .thread_name(|i| format!("bcu-scan-{i}"))
+            .start_handler(|_| set_current_thread_below_normal())
+            .build()
+            .unwrap_or_else(|_| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .expect("fallback rayon pool")
+            })
+    });
+    pool.install(f)
+}

@@ -173,6 +173,7 @@ fn merge_results(base: &mut Vec<AppEntry>, incoming: Vec<AppEntry>) {
 
 /// Full parallel application discovery pipeline matching BCUninstaller + WinGet.
 pub fn discover_installed_apps(cfg: &DiscoveryConfig) -> Vec<AppEntry> {
+    crate::win32::run_low_priority_rayon(|| {
     let mut registry_entries = Vec::new();
     let mut msi_products = HashSet::new();
     let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (
@@ -278,4 +279,5 @@ pub fn discover_installed_apps(cfg: &DiscoveryConfig) -> Vec<AppEntry> {
     });
 
     registry_entries
+    })
 }

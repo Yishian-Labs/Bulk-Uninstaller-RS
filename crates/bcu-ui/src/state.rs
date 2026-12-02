@@ -336,6 +336,7 @@ pub struct BulkUninstallerApp {
     pub service_search: String,
     pub service_filter: ServiceFilter,
     pub startup_selected_id: Option<String>,
+    pub startup_list_revision: u64,
 
     pub junk_nodes: Vec<JunkNode>,
     pub junk_scanning: bool,
@@ -343,6 +344,7 @@ pub struct BulkUninstallerApp {
     pub junk_selected_detail_idx: Option<usize>,
     pub junk_last_report: Option<JunkCleanupReport>,
     pub junk_title_context: String,
+    pub junk_list_revision: u64,
 
     pub status_note: String,
     pub window_size: WindowSize,
@@ -420,12 +422,14 @@ impl BulkUninstallerApp {
             service_search: String::new(),
             service_filter: ServiceFilter::All,
             startup_selected_id: None,
+            startup_list_revision: 1,
             junk_nodes: Vec::new(),
             junk_scanning: false,
             junk_move_to_trash: true,
             junk_selected_detail_idx: None,
             junk_last_report: None,
             junk_title_context: String::new(),
+            junk_list_revision: 1,
             status_note: "Scanning Windows applications...".to_string(),
             window_size: WindowSize {
                 width: 1440.0,
@@ -501,6 +505,7 @@ impl BulkUninstallerApp {
     pub fn trigger_scan(&self, context: &windows_reactor::ComponentContext<Self>) {
         let cfg = self.build_discovery_config();
         context.spawn_background(move |_cancel| {
+            win32::set_current_thread_below_normal();
             let apps = discover_installed_apps(&cfg);
             Message::ScanCompleted(apps)
         });
@@ -508,10 +513,10 @@ impl BulkUninstallerApp {
 
     pub fn rebuild_icon_cache(&mut self) {
         self.icon_cache.clear();
-        for app in &self.apps {
-            if let Some(bytes) = app.icon_bytes.as_ref() {
+        for app in &mut self.apps {
+            if let Some(bytes) = app.icon_bytes.take() {
                 if !bytes.is_empty() {
-                    let arc: Arc<[u8]> = Arc::from(bytes.as_slice());
+                    let arc: Arc<[u8]> = Arc::from(bytes);
                     self.icon_cache.insert(app.id.clone(), EncodedImage::new(arc));
                 }
             }
@@ -1283,13 +1288,26 @@ impl BulkUninstallerApp {
                 }
                 let total = items.len();
                 self.startups = items;
+                self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
                 self.list_revision = self.list_revision.wrapping_add(1);
                 self.status_note = format!("Loaded {total} startup entries & services.");
             }
-            Message::StartupSearchChanged(s) => self.startup_search = s,
-            Message::StartupKindFilterChanged(f) => self.startup_kind_filter = f,
-            Message::ServiceSearchChanged(s) => self.service_search = s,
-            Message::ServiceFilterChanged(f) => self.service_filter = f,
+            Message::StartupSearchChanged(s) => {
+                self.startup_search = s;
+                self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
+            }
+            Message::StartupKindFilterChanged(f) => {
+                self.startup_kind_filter = f;
+                self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
+            }
+            Message::ServiceSearchChanged(s) => {
+                self.service_search = s;
+                self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
+            }
+            Message::ServiceFilterChanged(f) => {
+                self.service_filter = f;
+                self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
+            }
             Message::ToggleStartupEnabled(id) => {
                 self.startup_selected_id = Some(id.clone());
                 if let Some(entry) = self.startups.iter_mut().find(|e| e.id == id) {
@@ -1297,6 +1315,7 @@ impl BulkUninstallerApp {
                     match set_startup_enabled(entry, target_enable) {
                         Ok(()) => {
                             entry.disabled = !target_enable;
+                            self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
                             self.status_note = format!(
                                 "{} '{}'",
                                 if target_enable { "Enabled" } else { "Disabled" },
@@ -1317,6 +1336,7 @@ impl BulkUninstallerApp {
                                 entry.service_running = start;
                             }
                         }
+                        self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
                         self.status_note = format!(
                             "{} service '{}'",
                             if start { "Started" } else { "Stopped" },
@@ -1338,6 +1358,7 @@ impl BulkUninstallerApp {
                         Ok(()) => {
                             let name = self.startups[idx].program_name.clone();
                             self.startups.remove(idx);
+                            self.startup_list_revision = self.startup_list_revision.wrapping_add(1);
                             self.status_note = format!(
                                 "Deleted startup entry '{name}' (backup saved if registry-backed)."
                             );
@@ -1360,6 +1381,7 @@ impl BulkUninstallerApp {
                 self.status_note = "Scanning Program Files for orphaned leftovers...".to_string();
                 let all_apps = self.apps.clone();
                 context.spawn_background(move |_cancel| {
+                    win32::set_current_thread_below_normal();
                     let nodes = JunkManager::scan_program_files_orphans(&all_apps);
                     Message::JunkScanCompleted {
                         nodes,
@@ -1397,6 +1419,7 @@ impl BulkUninstallerApp {
                 self.junk_selected_detail_idx = if count > 0 { Some(0) } else { None };
                 self.junk_title_context = title;
                 self.junk_last_report = None;
+                self.junk_list_revision = self.junk_list_revision.wrapping_add(1);
                 if count == 0 {
                     self.status_note = "Junk scan complete: no leftover items found.".to_string();
                 } else {
@@ -1412,22 +1435,26 @@ impl BulkUninstallerApp {
                 if let Some(node) = self.junk_nodes.get_mut(idx) {
                     node.selected = val;
                     self.junk_selected_detail_idx = Some(idx);
+                    self.junk_list_revision = self.junk_list_revision.wrapping_add(1);
                 }
             }
             Message::SelectJunkMinConfidence(min_level) => {
                 for node in &mut self.junk_nodes {
                     node.selected = node.level() >= min_level;
                 }
+                self.junk_list_revision = self.junk_list_revision.wrapping_add(1);
             }
             Message::SelectAllJunk(val) => {
                 for node in &mut self.junk_nodes {
                     node.selected = val;
                 }
+                self.junk_list_revision = self.junk_list_revision.wrapping_add(1);
             }
             Message::ToggleJunkMoveToTrash(val) => self.junk_move_to_trash = val,
             Message::InspectJunkNode(idx) => {
                 if idx < self.junk_nodes.len() {
                     self.junk_selected_detail_idx = Some(idx);
+                    self.junk_list_revision = self.junk_list_revision.wrapping_add(1);
                 }
             }
             Message::OpenJunkLocation(idx) => {
@@ -1481,6 +1508,7 @@ impl BulkUninstallerApp {
                 let report = delete_junk_nodes(&refs, self.junk_move_to_trash, Some(&bdir));
                 self.junk_nodes.retain(|n| !n.selected);
                 self.junk_selected_detail_idx = (!self.junk_nodes.is_empty()).then_some(0);
+                self.junk_list_revision = self.junk_list_revision.wrapping_add(1);
                 self.status_note = format!(
                     "Cleaned {} item(s) ({} freed, {} failed){}.",
                     report.deleted_count,
@@ -1594,6 +1622,7 @@ impl BulkUninstallerApp {
         self.status_note = "Scanning startup entries, scheduled tasks & services...".to_string();
         let mut apps_clone = self.apps.clone();
         context.spawn_background(move |_cancel| {
+            win32::set_current_thread_below_normal();
             let mut items = discover_all_startups();
             assign_startup_entries(&mut apps_clone, &mut items);
             let flags: Vec<(String, bool)> =
@@ -1618,6 +1647,7 @@ impl BulkUninstallerApp {
         let startups_loaded = self.startups_loaded;
         let startups = self.startups.clone();
         context.spawn_background(move |_cancel| {
+            win32::set_current_thread_below_normal();
             let effective_startups = if !startups_loaded && startups.is_empty() {
                 discover_fast_startups()
             } else {
