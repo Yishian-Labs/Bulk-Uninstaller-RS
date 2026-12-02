@@ -593,8 +593,8 @@ fn read_cert_name(cert: *const CERT_CONTEXT, flags: u32) -> String {
     }
 }
 
-/// Extracts an executable or icon file's large icon as a 32-bit BGRA BMP byte vector
-/// suitable for WinUI `EncodedImage`.
+/// Extracts an executable or icon file's large icon as a 32-bit RGBA PNG byte vector
+/// with preserved per-pixel transparency (and `hbmMask` fallback) for WinUI `EncodedImage`.
 pub fn extract_icon_bmp(path: &Path, icon_index: i32) -> Option<Vec<u8>> {
     let path_w = to_wide(&path.to_string_lossy());
     let mut hicon: HICON = std::ptr::null_mut();
@@ -627,20 +627,21 @@ pub fn extract_icon_bmp(path: &Path, icon_index: i32) -> Option<Vec<u8>> {
         return None;
     }
 
-    let bmp = hicon_to_bmp(hicon);
+    let png = hicon_to_png(hicon);
     unsafe {
         DestroyIcon(hicon);
     }
-    bmp
+    png
 }
 
-fn hicon_to_bmp(hicon: HICON) -> Option<Vec<u8>> {
+fn hicon_to_png(hicon: HICON) -> Option<Vec<u8>> {
     unsafe {
         let mut info: ICONINFO = std::mem::zeroed();
         if GetIconInfo(hicon, &mut info) == 0 {
             return None;
         }
-        let hbm = if !info.hbmColor.is_null() {
+        let has_color = !info.hbmColor.is_null();
+        let hbm = if has_color {
             info.hbmColor
         } else {
             info.hbmMask
@@ -661,16 +662,20 @@ fn hicon_to_bmp(hicon: HICON) -> Option<Vec<u8>> {
             return None;
         }
 
-        let w = bm.bmWidth;
-        let h = bm.bmHeight;
-        let pixel_bytes = (w as usize) * (h as usize) * 4;
+        let w = bm.bmWidth as usize;
+        let h = if has_color {
+            bm.bmHeight as usize
+        } else {
+            (bm.bmHeight as usize / 2).max(1)
+        };
+        let pixel_bytes = w * h * 4;
         let mut pixels = vec![0u8; pixel_bytes];
 
         let mut bi: BITMAPINFO = std::mem::zeroed();
         bi.bmiHeader = BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: h,
+            biWidth: w as i32,
+            biHeight: -(h as i32), // top-down
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB,
@@ -682,42 +687,152 @@ fn hicon_to_bmp(hicon: HICON) -> Option<Vec<u8>> {
         };
 
         let hdc = GetDC(std::ptr::null_mut());
-        let lines = GetDIBits(
-            hdc,
-            hbm,
-            0,
-            h as u32,
-            pixels.as_mut_ptr().cast(),
-            &mut bi,
-            DIB_RGB_COLORS,
-        );
-        ReleaseDC(std::ptr::null_mut(), hdc);
+        let lines = if has_color {
+            GetDIBits(
+                hdc,
+                info.hbmColor,
+                0,
+                h as u32,
+                pixels.as_mut_ptr().cast(),
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
+        } else {
+            0
+        };
 
+        // Check if color bitmap has real alpha channel; if all alpha bytes are 0 (or monochrome icon),
+        // read hbmMask as 32-bpp top-down (white=transparent, black=opaque).
+        let has_alpha = lines > 0 && pixels.chunks_exact(4).any(|px| px[3] != 0);
+        if (!has_alpha || !has_color) && !info.hbmMask.is_null() {
+            let mask_h = if has_color { h } else { h * 2 };
+            let mut mask_pixels = vec![0u8; w * mask_h * 4];
+            let mut mbi = bi;
+            mbi.bmiHeader.biHeight = -(mask_h as i32);
+            mbi.bmiHeader.biSizeImage = (w * mask_h * 4) as u32;
+            let mask_lines = GetDIBits(
+                hdc,
+                info.hbmMask,
+                0,
+                mask_h as u32,
+                mask_pixels.as_mut_ptr().cast(),
+                &mut mbi,
+                DIB_RGB_COLORS,
+            );
+            if mask_lines > 0 {
+                if has_color && lines > 0 {
+                    for (px, mpx) in pixels.chunks_exact_mut(4).zip(mask_pixels.chunks_exact(4)) {
+                        // In Windows AND mask: 0 = opaque, 255 = transparent.
+                        let is_transparent = mpx[0] > 128 && mpx[1] > 128 && mpx[2] > 128;
+                        px[3] = if is_transparent { 0 } else { 255 };
+                    }
+                } else {
+                    for i in 0..(w * h) {
+                        let and_m = &mask_pixels[i * 4..i * 4 + 4];
+                        let xor_m = &mask_pixels[(w * h + i) * 4..(w * h + i) * 4 + 4];
+                        let is_transparent = and_m[0] > 128;
+                        pixels[i * 4] = xor_m[0];
+                        pixels[i * 4 + 1] = xor_m[1];
+                        pixels[i * 4 + 2] = xor_m[2];
+                        pixels[i * 4 + 3] = if is_transparent { 0 } else { 255 };
+                    }
+                }
+            } else if has_color && lines > 0 {
+                for px in pixels.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+        }
+
+        ReleaseDC(std::ptr::null_mut(), hdc);
         if !info.hbmColor.is_null() {
             DeleteObject(info.hbmColor);
         }
         if !info.hbmMask.is_null() {
             DeleteObject(info.hbmMask);
         }
-        if lines == 0 {
+        if has_color && lines == 0 {
             return None;
         }
 
-        // Build 14-byte BITMAPFILEHEADER + 40-byte BITMAPINFOHEADER + pixel buffer
-        let total_len = 14 + 40 + pixel_bytes;
-        let mut out = Vec::with_capacity(total_len);
-        out.extend_from_slice(b"BM");
-        out.extend_from_slice(&(total_len as u32).to_le_bytes());
-        out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&54u32.to_le_bytes());
-        let hdr_slice = std::slice::from_raw_parts(
-            (&raw const bi.bmiHeader).cast::<u8>(),
-            size_of::<BITMAPINFOHEADER>(),
-        );
-        out.extend_from_slice(hdr_slice);
-        out.extend_from_slice(&pixels);
-        Some(out)
+        // Convert BGRA -> RGBA in place
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+        Some(encode_rgba_png(w as u32, h as u32, &pixels))
     }
+}
+
+fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row_len = (width as usize) * 4 + 1;
+    let raw_len = row_len * (height as usize);
+    let mut raw = Vec::with_capacity(raw_len);
+    for y in 0..height as usize {
+        raw.push(0u8); // filter type 0 (None)
+        let start = y * (width as usize) * 4;
+        raw.extend_from_slice(&rgba[start..start + (width as usize) * 4]);
+    }
+
+    // Wrap raw image in valid zlib stored DEFLATE blocks (max 65535 bytes per block).
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]); // zlib header (no compression / fast)
+    let chunks: Vec<&[u8]> = raw.chunks(65_535).collect();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_final = u8::from(idx + 1 == chunks.len());
+        let len = chunk.len() as u16;
+        let nlen = !len;
+        zlib.push(is_final);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&nlen.to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    let adler = adler32(&raw);
+    zlib.extend_from_slice(&adler.to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(&[137, 80, 78, 71, 13, 10, 26, 10]);
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    write_png_chunk(&mut png, b"IHDR", &ihdr);
+    write_png_chunk(&mut png, b"IDAT", &zlib);
+    write_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(tag);
+    out.extend_from_slice(data);
+    let mut crc_buf = Vec::with_capacity(4 + data.len());
+    crc_buf.extend_from_slice(tag);
+    crc_buf.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_buf).to_be_bytes());
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 /// Fast directory size calculation (in KB) using `FindFirstFileExW` with

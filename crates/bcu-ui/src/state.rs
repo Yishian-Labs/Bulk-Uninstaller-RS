@@ -128,6 +128,8 @@ pub enum Message {
     ExportSelectedBatch,
     ExportStorePs1,
     OpenProperties(Option<String>),
+    PropertiesTabChanged(usize),
+    OpenAppRegedit(String),
     OpenEditNote,
     NoteDraftChanged(String),
     SaveNote,
@@ -205,6 +207,7 @@ pub struct BulkUninstallerApp {
 
     // Dialog state
     pub dialog: ActiveDialog,
+    pub properties_tab: usize,
     pub note_draft: String,
     pub clipboard_template_draft: String,
 
@@ -251,6 +254,7 @@ impl BulkUninstallerApp {
             test_certificates: true,
             test_invalid: true,
             dialog: ActiveDialog::None,
+            properties_tab: 0,
             note_draft: String::new(),
             clipboard_template_draft:
                 "{DisplayName} | {DisplayVersion} | {Publisher} | {UninstallString}".to_string(),
@@ -693,8 +697,15 @@ impl BulkUninstallerApp {
             }
             Message::OpenProperties(id_opt) => {
                 if let Some(id) = id_opt.or_else(|| self.primary_selected_id.clone()) {
+                    self.properties_tab = 0;
                     self.dialog = ActiveDialog::Properties(id);
                 }
+            }
+            Message::PropertiesTabChanged(tab) => {
+                self.properties_tab = tab;
+            }
+            Message::OpenAppRegedit(reg) => {
+                win32::open_in_regedit(&reg);
             }
             Message::OpenEditNote => {
                 let sel = self.effective_selected_apps(None);

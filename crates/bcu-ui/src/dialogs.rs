@@ -18,89 +18,210 @@ pub fn attach_active_dialog(
                 return root;
             };
 
-            let cert_line = match &entry.certificate_info {
-                Some(ci) => format!(
-                    "{} — Subject: {} | Issuer: {}",
-                    entry.certificate.label(),
-                    ci.subject,
-                    ci.issuer
-                ),
-                None => entry.certificate.label().to_string(),
+            let yn = |b: bool| if b { "Yes" } else { "No" }.to_string();
+            let or_dash = |s: &str| {
+                if s.trim().is_empty() {
+                    "—".to_string()
+                } else {
+                    s.to_string()
+                }
+            };
+            let opt_str = |o: Option<&str>| or_dash(o.unwrap_or(""));
+            let opt_path = |o: Option<&std::path::PathBuf>| {
+                o.map(|p| p.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "—".to_string())
             };
 
-            let fields: &[(&str, String)] = &[
-                ("Display Name", entry.display_name.clone()),
-                ("Publisher", entry.publisher.clone()),
-                ("Version", entry.display_version.clone()),
-                ("Install Date", entry.install_date.clone().unwrap_or_default()),
-                ("Size", entry.format_size()),
-                ("Architecture", entry.is_64_bit.label().to_string()),
-                (
-                    "Uninstaller Kind",
-                    entry.uninstaller_kind.display_name().to_string(),
-                ),
-                ("Discovery Source", format!("{:?}", entry.discovery_source)),
-                ("Certificate", cert_line),
-                ("Integrity", entry.integrity().label().to_string()),
-                (
-                    "Install Location",
-                    entry
-                        .install_location
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                ),
-                (
-                    "Uninstall String",
-                    entry.uninstall_string.clone().unwrap_or_default(),
-                ),
-                (
-                    "Quiet Uninstall String",
-                    entry.quiet_uninstall_string.clone().unwrap_or_default(),
-                ),
-                (
-                    "Registry Path",
-                    entry.registry_path.clone().unwrap_or_default(),
-                ),
-                (
-                    "Product Code (GUID)",
-                    entry.bundle_provider_key.clone().unwrap_or_default(),
-                ),
-                ("About URL", entry.about_url.clone().unwrap_or_default()),
-                ("Custom Note", entry.custom_note.clone().unwrap_or_default()),
-            ];
+            let render_kv_rows = |items: Vec<(&'static str, String)>| -> View {
+                let rows: Vec<View> = items
+                    .into_iter()
+                    .map(|(k, v)| {
+                        Border::new()
+                            .padding(Thickness::xy(4.0, 3.0))
+                            .border_brush(ThemeBrush::CardStroke)
+                            .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                            .content(
+                                Grid::new()
+                                    .columns([GridLength::Pixel(168.0), GridLength::STAR])
+                                    .column_spacing(8.0)
+                                    .children((
+                                        TextBlock::new()
+                                            .grid_column(0)
+                                            .text(k)
+                                            .font_size(12.0)
+                                            .font_weight(FontWeight::SEMI_BOLD)
+                                            .text_wrapping(TextWrapping::Wrap),
+                                        TextBlock::new()
+                                            .grid_column(1)
+                                            .text(v)
+                                            .font_size(12.0)
+                                            .is_text_selection_enabled(true)
+                                            .text_wrapping(TextWrapping::Wrap),
+                                    )),
+                            )
+                            .into()
+                    })
+                    .collect();
+                StackPanel::new().spacing(2.0).children(rows).into()
+            };
 
-            let rows: Vec<View> = fields
-                .iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(k, v)| {
-                    Grid::new()
-                        .columns([GridLength::Pixel(160.0), GridLength::STAR])
-                        .column_spacing(10.0)
-                        .children((
-                            TextBlock::new()
-                                .grid_column(0)
-                                .text(*k)
-                                .font_weight(FontWeight::SEMI_BOLD),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(v)
-                                .is_text_selection_enabled(true)
-                                .text_wrapping(TextWrapping::Wrap),
-                        ))
-                        .into()
-                })
-                .collect();
+            let tab_bar = StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .children((
+                    Button::new()
+                        .content(if app.properties_tab == 0 { "• Overview" } else { "Overview" })
+                        .on_click(context.message(Message::PropertiesTabChanged(0))),
+                    Button::new()
+                        .content(if app.properties_tab == 1 { "• Uninstaller" } else { "Uninstaller" })
+                        .on_click(context.message(Message::PropertiesTabChanged(1))),
+                    Button::new()
+                        .content(if app.properties_tab == 2 { "• Registry" } else { "Registry" })
+                        .on_click(context.message(Message::PropertiesTabChanged(2))),
+                    Button::new()
+                        .content(if app.properties_tab == 3 { "• Certificates" } else { "Certificates" })
+                        .on_click(context.message(Message::PropertiesTabChanged(3))),
+                ));
+
+            let tab_body: View = match app.properties_tab {
+                1 => {
+                    let mut items = vec![
+                        ("Uninstaller Kind", entry.uninstaller_kind.display_name().to_string()),
+                        ("Discovery Source", format!("{:?}", entry.discovery_source)),
+                        ("Uninstall Possible", yn(entry.uninstall_possible())),
+                        ("Quiet Uninstall Possible", yn(entry.quiet_uninstall_possible())),
+                        ("Uninstall String", opt_str(entry.uninstall_string.as_deref())),
+                        ("Quiet Uninstall String", opt_str(entry.quiet_uninstall_string.as_deref())),
+                        ("Modify Path", opt_str(entry.modify_path.as_deref())),
+                        ("Uninstaller File", opt_path(entry.uninstaller_full_filename.as_ref())),
+                        ("Uninstaller Location", opt_path(entry.uninstaller_location.as_ref())),
+                        ("Install Location", opt_path(entry.install_location.as_ref())),
+                        ("Install Source", opt_path(entry.install_source.as_ref())),
+                        ("Display Icon", opt_str(entry.display_icon.as_deref())),
+                    ];
+                    if !entry.sorted_executables.is_empty() {
+                        let list = entry
+                            .sorted_executables
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        items.push(("Detected Executables", list));
+                    }
+                    if !entry.additional_junk_paths.is_empty() {
+                        let junk = entry
+                            .additional_junk_paths
+                            .iter()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        items.push(("Additional Paths", junk));
+                    }
+                    render_kv_rows(items)
+                }
+                2 => {
+                    let reg_items = vec![
+                        ("Is Registered", yn(entry.is_registered)),
+                        ("Registry Path", opt_str(entry.registry_path.as_deref())),
+                        ("Registry Key Name", opt_str(entry.registry_key_name.as_deref())),
+                        ("Parent Key Name", opt_str(entry.parent_key_name.as_deref())),
+                        ("Product Code / GUID", opt_str(entry.bundle_provider_key.as_deref())),
+                        ("Rating ID", opt_str(entry.rating_id.as_deref())),
+                    ];
+                    let mut parts: Vec<View> = vec![render_kv_rows(reg_items)];
+                    if let Some(reg) = entry.registry_path.clone() {
+                        parts.push(
+                            Button::new()
+                                .content("Open key in Regedit")
+                                .on_click(context.message(Message::OpenAppRegedit(reg)))
+                                .into(),
+                        );
+                    }
+                    StackPanel::new().spacing(8.0).children(parts).into()
+                }
+                3 => {
+                    let (subj, iss, valid) = match &entry.certificate_info {
+                        Some(ci) => (
+                            or_dash(&ci.subject),
+                            or_dash(&ci.issuer),
+                            yn(ci.verified),
+                        ),
+                        None => ("—".to_string(), "—".to_string(), "No".to_string()),
+                    };
+                    let mut cert_items = vec![
+                        ("Certificate Status", entry.certificate.label().to_string()),
+                        ("Chain Verified", valid),
+                        ("Subject", subj),
+                        ("Issuer", iss),
+                    ];
+                    let tested: Vec<String> = entry
+                        .sorted_executables
+                        .iter()
+                        .take(2)
+                        .chain(entry.uninstaller_full_filename.iter())
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect();
+                    if !tested.is_empty() {
+                        cert_items.push(("Checked Binaries", tested.join("\n")));
+                    }
+                    render_kv_rows(cert_items)
+                }
+                _ => render_kv_rows(vec![
+                    ("Display Name", or_dash(&entry.display_name)),
+                    ("Raw Display Name", opt_str(entry.raw_display_name.as_deref())),
+                    ("Display Name Trimmed", or_dash(&entry.display_name_trimmed())),
+                    ("Publisher", or_dash(&entry.publisher)),
+                    ("Publisher Trimmed", or_dash(&entry.publisher_trimmed())),
+                    ("Version", or_dash(&entry.display_version)),
+                    ("Install Date", opt_str(entry.install_date.as_deref())),
+                    ("Estimated Size", entry.format_size()),
+                    ("Architecture", entry.is_64_bit.label().to_string()),
+                    ("Uninstaller Kind", entry.uninstaller_kind.display_name().to_string()),
+                    ("Discovery Source", format!("{:?}", entry.discovery_source)),
+                    ("Certificate", entry.certificate.label().to_string()),
+                    ("Integrity", entry.integrity().label().to_string()),
+                    ("Uninstall Possible", yn(entry.uninstall_possible())),
+                    ("Quiet Uninstall Possible", yn(entry.quiet_uninstall_possible())),
+                    ("Is Registered", yn(entry.is_registered)),
+                    ("Is Unregistered / Orphan", yn(entry.is_orphaned)),
+                    ("System Component", yn(entry.system_component)),
+                    ("Protected", yn(entry.is_protected)),
+                    ("Is Update", yn(entry.is_update)),
+                    ("Script Tweak", yn(entry.is_script_tweak)),
+                    ("Web Browser", yn(entry.is_web_browser)),
+                    ("Startup Entries", yn(entry.has_startups)),
+                    ("Is Valid", yn(entry.is_valid)),
+                    ("Product Code (GUID)", opt_str(entry.bundle_provider_key.as_deref())),
+                    ("Rating ID", opt_str(entry.rating_id.as_deref())),
+                    ("Install Location", opt_path(entry.install_location.as_ref())),
+                    ("Install Source", opt_path(entry.install_source.as_ref())),
+                    ("Uninstaller File", opt_path(entry.uninstaller_full_filename.as_ref())),
+                    ("Uninstall String", opt_str(entry.uninstall_string.as_deref())),
+                    ("Quiet Uninstall String", opt_str(entry.quiet_uninstall_string.as_deref())),
+                    ("Modify Path", opt_str(entry.modify_path.as_deref())),
+                    ("Display Icon", opt_str(entry.display_icon.as_deref())),
+                    ("About URL", opt_str(entry.about_url.as_deref())),
+                    ("Comment", opt_str(entry.comment.as_deref())),
+                    ("Custom Note", opt_str(entry.custom_note.as_deref())),
+                    ("Registry Path", opt_str(entry.registry_path.as_deref())),
+                ]),
+            };
 
             let dialog = ContentDialog::new()
                 .is_open(true)
                 .title(format!("Properties — {}", entry.display_name))
                 .close_button_text("Close")
                 .content(
-                    ScrollViewer::new()
-                        .max_height(460.0)
-                        .min_width(540.0)
-                        .content(StackPanel::new().spacing(6.0).children(rows)),
+                    StackPanel::new()
+                        .max_width(492.0)
+                        .spacing(8.0)
+                        .children((
+                            tab_bar,
+                            ScrollViewer::new()
+                                .max_height(430.0)
+                                .content(tab_body),
+                        )),
                 )
                 .on_closed(context.callback(|_| Message::CloseDialog));
 
@@ -297,19 +418,23 @@ pub fn attach_active_dialog(
 
             let mut body_children: Vec<View> = vec![
                 StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(8.0)
+                    .spacing(6.0)
                     .children((
                         Button::new()
                             .content(cap_btn_label)
                             .is_enabled(app.target_state.countdown_secs == 0)
                             .on_click(context.message(Message::StartWindowCaptureCountdown)),
-                        Button::new()
-                            .content("Browse EXE / Shortcut...")
-                            .on_click(context.message(Message::PickTargetExecutable)),
-                        Button::new()
-                            .content("Browse Folder...")
-                            .on_click(context.message(Message::PickTargetFolder)),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .children((
+                                Button::new()
+                                    .content("Browse EXE / Shortcut...")
+                                    .on_click(context.message(Message::PickTargetExecutable)),
+                                Button::new()
+                                    .content("Browse Folder...")
+                                    .on_click(context.message(Message::PickTargetFolder)),
+                            )),
                     ))
                     .into(),
             ];
@@ -349,7 +474,7 @@ pub fn attach_active_dialog(
                 .close_button_text("Close")
                 .content(
                     StackPanel::new()
-                        .min_width(540.0)
+                        .max_width(492.0)
                         .spacing(10.0)
                         .children(body_children),
                 )
@@ -573,8 +698,8 @@ pub fn attach_active_dialog(
                 .default_button(ContentDialogButton::Primary)
                 .content(
                     ScrollViewer::new()
-                        .max_height(520.0)
-                        .min_width(580.0)
+                        .max_height(500.0)
+                        .max_width(492.0)
                         .content(StackPanel::new().spacing(8.0).children(sections)),
                 )
                 .on_closed(context.callback(|res: ContentDialogResult| {
@@ -754,7 +879,7 @@ pub fn attach_active_dialog(
                 .title(title)
                 .content(
                     StackPanel::new()
-                        .min_width(600.0)
+                        .max_width(492.0)
                         .spacing(8.0)
                         .children(panel_children),
                 );
