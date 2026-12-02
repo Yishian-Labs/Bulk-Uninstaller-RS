@@ -11,7 +11,7 @@ use crate::win32::{
     read_reg_values_map, verify_authenticode, RegHive, RegValue, RegView,
 };
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// Sift4 string distance (ported from BCUninstaller's `Sift4.SimplestDistance`).
@@ -452,6 +452,31 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
     let new_cert_entries: std::sync::Mutex<Vec<(PathBuf, Option<CertificateInfo>)>> =
         std::sync::Mutex::new(Vec::new());
 
+    // Pre-compute unique InstallLocation folder sizes in parallel so multiple entries
+    // sharing the same root directory (e.g. Battle.net/World of Warcraft editions) only scan disk once.
+    let dir_size_cache: HashMap<String, u64> = if cfg.compute_sizes {
+        let mut unique_locs: HashMap<String, PathBuf> = HashMap::new();
+        for entry in entries.iter() {
+            if entry.estimated_size_kb == 0 {
+                if let Some(loc) = entry.install_location.as_deref() {
+                    if is_valid_install_location(loc) {
+                        let key = loc
+                            .to_string_lossy()
+                            .trim_end_matches(['\\', '/'])
+                            .to_ascii_lowercase();
+                        unique_locs.entry(key).or_insert_with(|| loc.to_path_buf());
+                    }
+                }
+            }
+        }
+        unique_locs
+            .into_par_iter()
+            .map(|(k, path)| (k, fast_dir_size_kb(&path)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
     entries.par_iter_mut().for_each(|entry| {
         // 1. Quiet command synthesis (matches BCU's quiet generators)
         if cfg.quiet_automatization {
@@ -580,11 +605,18 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
                     .and_then(format_file_creation_date)
             });
 
-        // 7. Fast directory size calculation
+        // 7. Fast directory size calculation (shared per normalized InstallLocation)
         if cfg.compute_sizes && entry.estimated_size_kb == 0 {
             if let Some(loc) = entry.install_location.as_deref() {
                 if is_valid_install_location(loc) {
-                    entry.estimated_size_kb = fast_dir_size_kb(loc);
+                    let key = loc
+                        .to_string_lossy()
+                        .trim_end_matches(['\\', '/'])
+                        .to_ascii_lowercase();
+                    entry.estimated_size_kb = dir_size_cache
+                        .get(&key)
+                        .copied()
+                        .unwrap_or_else(|| fast_dir_size_kb(loc));
                 }
             }
         }

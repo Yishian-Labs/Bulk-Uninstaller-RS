@@ -5,22 +5,13 @@ use crate::menus::{build_row_context_menu, build_table_context_menu};
 use crate::state::{BulkUninstallerApp, Message, TreemapCache};
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
-    compute_squarified_layout, format_kb, AppEntry, CertificateStatus, RowCategoryColor,
-    SortColumn, TreemapInput, TreemapRect, UninstallerType,
+    compute_squarified_layout, format_kb, AppEntry, RowCategoryColor, SortColumn, TreemapInput,
+    TreemapRect,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use windows_reactor::*;
-
-fn blend_over_surface(alpha: u8, r: u8, g: u8, b: u8) -> Color {
-    let a = alpha as u16;
-    let inv = 255 - a;
-    let br = ((r as u16 * a + 32 * inv) / 255) as u8;
-    let bg = ((g as u16 * a + 32 * inv) / 255) as u8;
-    let bb = ((b as u16 * a + 36 * inv) / 255) as u8;
-    Color::argb(255, br, bg, bb)
-}
 
 pub fn build_table_and_treemap(
     app: &BulkUninstallerApp,
@@ -120,7 +111,7 @@ pub fn build_table_and_treemap(
                 let item = &snap[idx];
                 let is_selected = selected_ids.contains(&item.id);
                 let bg: Brush = if is_selected {
-                    blend_over_surface(100, 30, 144, 255).into()
+                    Color::argb(92, 30, 144, 255).into()
                 } else {
                     let cat = RowCategoryColor::classify(
                         item,
@@ -129,8 +120,8 @@ pub fn build_table_and_treemap(
                         test_certificates,
                     );
                     match cat.argb(colorblind, 72) {
-                        Some((a, r, g, b)) => blend_over_surface(a, r, g, b).into(),
-                        None => Color::argb(255, 32, 32, 36).into(),
+                        Some((a, r, g, b)) => Color::argb(a, r, g, b).into(),
+                        None => ThemeBrush::CardBackground.into(),
                     }
                 };
 
@@ -360,7 +351,6 @@ fn build_treemap_card(
     apps_snapshot: &[AppEntry],
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> Border {
-    const MAX_NAMED_TILES: usize = 60;
     let sidebar_w = if app.show_sidebar { 310.0 } else { 0.0 };
     let treemap_w = (app.window_size.width - sidebar_w - 110.0).max(360.0);
     let treemap_h = 120.0;
@@ -382,9 +372,8 @@ fn build_treemap_card(
                 .collect();
             sized.sort_by(|a, b| b.estimated_size_kb.cmp(&a.estimated_size_kb));
 
-            let mut inputs: Vec<TreemapInput> = sized
-                .iter()
-                .take(MAX_NAMED_TILES)
+            let inputs: Vec<TreemapInput> = sized
+                .into_iter()
                 .map(|item| TreemapInput {
                     id: item.id.clone(),
                     label: item.display_name.clone(),
@@ -395,22 +384,6 @@ fn build_treemap_card(
                     is_valid: item.is_valid,
                 })
                 .collect();
-
-            if sized.len() > MAX_NAMED_TILES {
-                let tail = &sized[MAX_NAMED_TILES..];
-                let tail_kb: u64 = tail.iter().map(|a| a.estimated_size_kb).sum();
-                if tail_kb > 0 {
-                    inputs.push(TreemapInput {
-                        id: "__others__".to_string(),
-                        label: format!("Others ({} apps)", tail.len()),
-                        size_kb: tail_kb,
-                        uninstaller_kind: UninstallerType::Unknown,
-                        certificate: CertificateStatus::NotFound,
-                        is_orphaned: false,
-                        is_valid: true,
-                    });
-                }
-            }
 
             let computed =
                 compute_squarified_layout(treemap_w, treemap_h, &inputs, app.treemap_log_scale);
@@ -430,18 +403,13 @@ fn build_treemap_card(
 
     let blocks: Vec<View> = rects
         .into_iter()
-        .filter(|r| r.width >= 4.0 && r.height >= 4.0)
+        .filter(|r| r.width >= 3.0 && r.height >= 3.0)
         .map(|r| {
-            let is_others = r.item.id == "__others__";
-            let is_sel = !is_others && app.selected_ids.contains(&r.item.id);
-            let fill = if is_others {
-                Color::argb(210, 100, 116, 139)
-            } else {
-                by_id
-                    .get(r.item.id.as_str())
-                    .map(|a| app.treemap_fill(a, is_sel))
-                    .unwrap_or(Color::argb(240, 118, 152, 198))
-            };
+            let is_sel = app.selected_ids.contains(&r.item.id);
+            let fill = by_id
+                .get(r.item.id.as_str())
+                .map(|a| app.treemap_fill(a, is_sel))
+                .unwrap_or(Color::argb(240, 118, 152, 198));
             let tip = format!("{} — {}", r.item.label, format_kb(r.item.size_kb));
             let id_click = r.item.id.clone();
             let s_click = sender.clone();
@@ -457,7 +425,7 @@ fn build_treemap_card(
                 Border::new().into()
             };
 
-            let mut tile = Border::new()
+            let tile = Border::new()
                 .canvas_left(r.x + 1.0)
                 .canvas_top(r.y + 1.0)
                 .width((r.width - 2.0).max(1.0))
@@ -467,10 +435,8 @@ fn build_treemap_card(
                 .border_brush(Color::argb(180, 18, 18, 22))
                 .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
                 .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
-                .content(inner);
-
-            if !is_others {
-                tile = tile.on_pointer_pressed(move |ev: PointerEventInfo| {
+                .content(inner)
+                .on_pointer_pressed(move |ev: PointerEventInfo| {
                     if ev.is_left_button_pressed {
                         let _ = s_click.send(Message::SelectFromTreemap {
                             id: id_click.clone(),
@@ -478,7 +444,6 @@ fn build_treemap_card(
                         });
                     }
                 });
-            }
 
             if is_sel {
                 tile.tooltip(tip).menu(build_row_context_menu(
