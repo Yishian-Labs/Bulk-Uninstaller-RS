@@ -27,7 +27,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows_reactor::{
     Color, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
     ScrollViewMetrics, WindowSize,
@@ -345,6 +345,8 @@ pub struct BulkUninstallerApp {
     pub table_h_scroll_ref: ElementRef<ScrollView>,
     pub table_h_scroll_metrics: Rc<Cell<ScrollViewMetrics>>,
     pub _table_h_scroll_obs: ElementObservation,
+    pub pending_h_scroll_x: Option<f64>,
+    pub last_h_wheel_at: Option<Instant>,
 }
 
 impl BulkUninstallerApp {
@@ -426,6 +428,8 @@ impl BulkUninstallerApp {
             table_h_scroll_ref,
             table_h_scroll_metrics,
             _table_h_scroll_obs,
+            pending_h_scroll_x: None,
+            last_h_wheel_at: None,
         }
     }
 
@@ -601,12 +605,21 @@ impl BulkUninstallerApp {
                 if self.section == NavSection::Applications && self.dialog == ActiveDialog::None {
                     let m = self.table_h_scroll_metrics.get();
                     let max_x = (m.extent_width - m.viewport_width).max(0.0);
+                    let now = Instant::now();
+                    let base_x = match (self.pending_h_scroll_x, self.last_h_wheel_at) {
+                        (Some(px), Some(ts)) if now.duration_since(ts) < Duration::from_millis(220) => {
+                            px
+                        }
+                        _ => m.horizontal_offset,
+                    };
                     let step = -(delta as f64) * 0.9;
                     let target_x = if max_x > 0.0 {
-                        (m.horizontal_offset + step).clamp(0.0, max_x)
+                        (base_x + step).clamp(0.0, max_x)
                     } else {
-                        (m.horizontal_offset + step).max(0.0)
+                        (base_x + step).max(0.0)
                     };
+                    self.pending_h_scroll_x = Some(target_x);
+                    self.last_h_wheel_at = Some(now);
                     let _ = self.table_h_scroll_ref.request_scroll_to(
                         target_x,
                         m.vertical_offset,
