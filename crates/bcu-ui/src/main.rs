@@ -16,7 +16,10 @@ use leftovers_page::build_leftovers_page;
 use menus::{build_command_bar, build_menu_bar};
 use settings_page::build_settings_page;
 use sidebar::build_right_sidebar;
-use startup_page::{build_bho_page, build_services_page, build_startup_page, build_tasks_page};
+use startup_page::{
+    build_bho_page, build_services_page, build_startup_page, build_tasks_page,
+    build_unified_manager_page,
+};
 use state::{BulkUninstallerApp, Message, NavSection};
 use std::rc::Rc;
 use table_view::build_table_and_treemap;
@@ -37,7 +40,11 @@ impl Component for BulkUninstallerApp {
                 if let Some(parsed) = UninstallList::from_bcul_xml(&xml) {
                     app.advanced_list = parsed;
                     app.advanced_mode = true;
-                    app.status_note = format!("Loaded filter list: {bcul_arg}");
+                    app.status_note = bcu_core::tr_fmt(
+                        app.lang(),
+                        "bcul.loaded_list",
+                        &[&bcul_arg],
+                    );
                 }
             }
         }
@@ -77,6 +84,14 @@ impl Component for BulkUninstallerApp {
         let lang = self.lang();
         let page_content: View = match self.section {
             NavSection::Applications => self.view_applications_page(context),
+            NavSection::Startup
+            | NavSection::Services
+            | NavSection::ScheduledTasks
+            | NavSection::BrowserHelpers
+                if !self.settings.separate_manager_tabs =>
+            {
+                build_unified_manager_page(self, context)
+            }
             NavSection::Startup => build_startup_page(self, context),
             NavSection::Services => build_services_page(self, context),
             NavSection::ScheduledTasks => build_tasks_page(self, context),
@@ -85,43 +100,73 @@ impl Component for BulkUninstallerApp {
             NavSection::Settings => build_settings_page(self, context),
         };
 
+        let mut nav_items: Vec<View> = vec![NavigationViewItem::new()
+            .tag(NavSection::Applications.tag())
+            .content(bcu_core::tr_key(lang, "nav.applications"))
+            .icon(Icon::font("\u{E71D}"))
+            .is_selected(self.section == NavSection::Applications)
+            .into()];
+
+        if self.settings.separate_manager_tabs {
+            nav_items.extend([
+                NavigationViewItem::new()
+                    .tag(NavSection::Startup.tag())
+                    .content(bcu_core::tr_key(lang, "nav.startup"))
+                    .icon(Icon::font("\u{E7E8}"))
+                    .is_selected(self.section == NavSection::Startup)
+                    .into(),
+                NavigationViewItem::new()
+                    .tag(NavSection::Services.tag())
+                    .content(bcu_core::tr_key(lang, "nav.services"))
+                    .icon(Icon::font("\u{E90F}"))
+                    .is_selected(self.section == NavSection::Services)
+                    .into(),
+                NavigationViewItem::new()
+                    .tag(NavSection::ScheduledTasks.tag())
+                    .content(bcu_core::tr_key(lang, "nav.tasks"))
+                    .icon(Icon::font("\u{E823}"))
+                    .is_selected(self.section == NavSection::ScheduledTasks)
+                    .into(),
+                NavigationViewItem::new()
+                    .tag(NavSection::BrowserHelpers.tag())
+                    .content(bcu_core::tr_key(lang, "nav.bho"))
+                    .icon(Icon::font("\u{E774}"))
+                    .is_selected(self.section == NavSection::BrowserHelpers)
+                    .into(),
+            ]);
+        } else {
+            let manager_active = matches!(
+                self.section,
+                NavSection::Startup
+                    | NavSection::Services
+                    | NavSection::ScheduledTasks
+                    | NavSection::BrowserHelpers
+            );
+            nav_items.push(
+                NavigationViewItem::new()
+                    .tag(NavSection::Startup.tag())
+                    .content(bcu_core::tr_key(lang, "nav.managers"))
+                    .icon(Icon::font("\u{E7E8}"))
+                    .is_selected(manager_active)
+                    .into(),
+            );
+        }
+
+        nav_items.push(
+            NavigationViewItem::new()
+                .tag(NavSection::Leftovers.tag())
+                .content(bcu_core::tr_key(lang, "nav.leftovers"))
+                .icon(Icon::font("\u{EA99}"))
+                .is_selected(self.section == NavSection::Leftovers)
+                .into(),
+        );
+
         let nav = NavigationView::new()
             .pane_title("Bulk Uninstaller RS")
             .pane_display_mode(NavigationViewPaneDisplayMode::LeftCompact)
             .is_settings_visible(false)
             .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
-            .menu_items((
-                NavigationViewItem::new()
-                    .tag(NavSection::Applications.tag())
-                    .content(bcu_core::tr_key(lang, "nav.applications"))
-                    .icon(Icon::font("\u{E71D}"))
-                    .is_selected(self.section == NavSection::Applications),
-                NavigationViewItem::new()
-                    .tag(NavSection::Startup.tag())
-                    .content(bcu_core::tr_key(lang, "nav.startup"))
-                    .icon(Icon::font("\u{E7E8}"))
-                    .is_selected(self.section == NavSection::Startup),
-                NavigationViewItem::new()
-                    .tag(NavSection::Services.tag())
-                    .content(bcu_core::tr_key(lang, "nav.services"))
-                    .icon(Icon::font("\u{E90F}"))
-                    .is_selected(self.section == NavSection::Services),
-                NavigationViewItem::new()
-                    .tag(NavSection::ScheduledTasks.tag())
-                    .content(bcu_core::tr_key(lang, "nav.tasks"))
-                    .icon(Icon::font("\u{E823}"))
-                    .is_selected(self.section == NavSection::ScheduledTasks),
-                NavigationViewItem::new()
-                    .tag(NavSection::BrowserHelpers.tag())
-                    .content(bcu_core::tr_key(lang, "nav.bho"))
-                    .icon(Icon::font("\u{E774}"))
-                    .is_selected(self.section == NavSection::BrowserHelpers),
-                NavigationViewItem::new()
-                    .tag(NavSection::Leftovers.tag())
-                    .content(bcu_core::tr_key(lang, "nav.leftovers"))
-                    .icon(Icon::font("\u{EA99}"))
-                    .is_selected(self.section == NavSection::Leftovers),
-            ))
+            .menu_items(nav_items)
             .footer_menu_items((NavigationViewItem::new()
                 .tag(NavSection::Settings.tag())
                 .content(bcu_core::tr_key(lang, "nav.settings"))

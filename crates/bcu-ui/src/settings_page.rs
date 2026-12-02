@@ -421,6 +421,12 @@ pub fn build_settings_page(
                                 })),
                         ))
                         .into(),
+                    chk(
+                        tr_key(lang, "settings.iface.separate_managers"),
+                        s.separate_manager_tabs,
+                        SettingOp::SeparateManagerTabs,
+                        context,
+                    ),
                     chk_msg(tr_key(lang, "settings.colorblind"), app.colorblind, |v| {
                         let _ = v;
                         Message::RunMenuAction("toggle_colorblind".to_string())

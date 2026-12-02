@@ -216,6 +216,7 @@ pub struct AppSettings {
     pub treemap_log_scale: bool,
     pub highlight_special: bool,
     pub show_protected_startups: bool,
+    pub separate_manager_tabs: bool,
 
     // 3. Verification & Detection
     pub discovery: DiscoveryConfig,
@@ -254,6 +255,7 @@ pub struct AppSettings {
     // 7. Advanced & Privacy
     pub advanced_mode: bool,
     pub local_ratings_enabled: bool,
+    pub app_ratings: std::collections::HashMap<String, u8>,
     pub check_for_updates: bool,
 }
 
@@ -284,6 +286,7 @@ impl Default for AppSettings {
             treemap_log_scale: true,
             highlight_special: true,
             show_protected_startups: false,
+            separate_manager_tabs: true,
             discovery: DiscoveryConfig::default(),
             test_invalid: true,
             cache_app_info: true,
@@ -312,6 +315,7 @@ impl Default for AppSettings {
             create_reg_backups: true,
             advanced_mode: false,
             local_ratings_enabled: false,
+            app_ratings: std::collections::HashMap::new(),
             check_for_updates: false,
         }
     }

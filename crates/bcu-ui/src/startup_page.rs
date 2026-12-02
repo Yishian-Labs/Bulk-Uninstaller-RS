@@ -5,7 +5,10 @@
 //! - Browser Extensions (`NavSection::BrowserHelpers` — IE / Shell BHOs)
 
 use crate::menus::key_to_str;
-use crate::state::{BulkUninstallerApp, Message, ServiceFilter, StartupKindFilter, TaskStateFilter};
+use crate::state::{
+    BulkUninstallerApp, Message, ServiceFilter, StartupKindFilter, TaskStateFilter,
+    UnifiedManagerScope,
+};
 use bcu_core::startup::{StartupEntryItem, StartupKind, StartupSortColumn};
 use bcu_core::{tr_fmt, tr_key};
 use std::rc::Rc;
@@ -53,6 +56,7 @@ pub fn build_startup_page(
         tr_key(lang, "startup.search.startup"),
         context.callback(|s: Rc<str>| Message::StartupSearchChanged(s.to_string())),
         chips,
+        None,
         tr_key(lang, "startup.loading.startup"),
         tr_key(lang, "startup.empty"),
     )
@@ -97,6 +101,7 @@ pub fn build_services_page(
         tr_key(lang, "startup.search.services"),
         context.callback(|s: Rc<str>| Message::ServiceSearchChanged(s.to_string())),
         chips,
+        None,
         tr_key(lang, "startup.loading.services"),
         tr_key(lang, "startup.empty"),
     )
@@ -140,6 +145,7 @@ pub fn build_tasks_page(
         tr_key(lang, "startup.search.tasks"),
         context.callback(|s: Rc<str>| Message::TaskSearchChanged(s.to_string())),
         chips,
+        None,
         tr_key(lang, "startup.loading.tasks"),
         tr_key(lang, "startup.empty"),
     )
@@ -183,7 +189,119 @@ pub fn build_bho_page(
         tr_key(lang, "startup.search.bho"),
         context.callback(|s: Rc<str>| Message::BhoSearchChanged(s.to_string())),
         chips,
+        None,
         tr_key(lang, "startup.loading.bho"),
+        tr_key(lang, "startup.empty"),
+    )
+}
+
+pub fn build_unified_manager_page(
+    app: &BulkUninstallerApp,
+    context: &mut ViewContext<BulkUninstallerApp>,
+) -> View {
+    let lang = app.lang();
+    let scope = app.unified_manager_scope;
+    let (total, enabled_count, disabled_count, linked_count) =
+        count_entries(&app.startups, |s| scope.matches(s.kind));
+
+    let scope_labels: Vec<Rc<str>> = UnifiedManagerScope::ALL
+        .iter()
+        .map(|s| Rc::from(s.label_i18n(lang)))
+        .collect();
+    let scope_idx = UnifiedManagerScope::ALL
+        .iter()
+        .position(|&s| s == scope)
+        .unwrap_or(0);
+    let scope_combo: View = ComboBox::new()
+        .min_width(210.0)
+        .items_source(scope_labels)
+        .selected_index(scope_idx)
+        .on_selection_changed(context.callback(|idx: Option<usize>| {
+            let chosen = idx
+                .and_then(|i| UnifiedManagerScope::ALL.get(i).copied())
+                .unwrap_or(UnifiedManagerScope::All);
+            Message::UnifiedScopeChanged(chosen)
+        }))
+        .into();
+
+    let chips: Vec<View> = match scope {
+        UnifiedManagerScope::All => Vec::new(),
+        UnifiedManagerScope::Startup => [
+            (StartupKindFilter::All, tr_key(lang, "startup.subtab.run")),
+            (StartupKindFilter::RunKeys, tr_key(lang, "startup.kind.run")),
+            (StartupKindFilter::Folders, tr_key(lang, "startup.kind.folder")),
+        ]
+        .into_iter()
+        .map(|(kf, lbl)| {
+            chip_button(
+                lbl,
+                app.startup_kind_filter == kf,
+                context.message(Message::StartupKindFilterChanged(kf)),
+            )
+        })
+        .collect(),
+        UnifiedManagerScope::Services => [
+            (ServiceFilter::All, tr_key(lang, "common.all")),
+            (ServiceFilter::Running, tr_key(lang, "startup.filter.running")),
+            (ServiceFilter::Stopped, tr_key(lang, "startup.filter.stopped")),
+            (ServiceFilter::Disabled, tr_key(lang, "startup.filter.disabled")),
+        ]
+        .into_iter()
+        .map(|(sf, lbl)| {
+            chip_button(
+                lbl,
+                app.service_filter == sf,
+                context.message(Message::ServiceFilterChanged(sf)),
+            )
+        })
+        .collect(),
+        UnifiedManagerScope::Tasks => [
+            (TaskStateFilter::All, tr_key(lang, "common.all")),
+            (TaskStateFilter::Enabled, tr_key(lang, "startup.filter.enabled")),
+            (TaskStateFilter::Disabled, tr_key(lang, "startup.filter.disabled")),
+        ]
+        .into_iter()
+        .map(|(tf, lbl)| {
+            chip_button(
+                lbl,
+                app.task_filter == tf,
+                context.message(Message::TaskFilterChanged(tf)),
+            )
+        })
+        .collect(),
+        UnifiedManagerScope::BrowserHelpers => [
+            (TaskStateFilter::All, tr_key(lang, "common.all")),
+            (TaskStateFilter::Enabled, tr_key(lang, "startup.filter.enabled")),
+            (TaskStateFilter::Disabled, tr_key(lang, "startup.filter.disabled")),
+        ]
+        .into_iter()
+        .map(|(tf, lbl)| {
+            chip_button(
+                lbl,
+                app.bho_filter == tf,
+                context.message(Message::BhoFilterChanged(tf)),
+            )
+        })
+        .collect(),
+    };
+
+    render_entries_page(
+        app,
+        context,
+        tr_key(lang, "nav.managers"),
+        total,
+        enabled_count,
+        disabled_count,
+        linked_count,
+        Rc::clone(&app.unified_entries_snapshot),
+        app.unified_snapshot_rev,
+        app.startups_scanning || app.scheduled_tasks_scanning,
+        &app.unified_manager_search,
+        tr_key(lang, "sidebar.search_ph"),
+        context.callback(|s: Rc<str>| Message::UnifiedSearchChanged(s.to_string())),
+        chips,
+        Some(scope_combo),
+        tr_key(lang, "startup.scanning_all"),
         tr_key(lang, "startup.empty"),
     )
 }
@@ -244,63 +362,76 @@ fn build_startup_context_menu(
     );
 
     let items = vec![
-        if has_exe {
-            MenuItem::item("open_exe", tr_key(lang, "startup.ctx.open_exe"))
-        } else {
-            MenuItem::disabled("open_exe", tr_key(lang, "startup.ctx.open_exe"))
-        },
-        if has_link {
-            MenuItem::item("open_link", tr_key(lang, "startup.ctx.open_link"))
-        } else {
-            MenuItem::disabled("open_link", tr_key(lang, "startup.ctx.open_link"))
-        },
-        if has_cmd {
-            MenuItem::item("run_cmd", tr_key(lang, "startup.ctx.run_cmd"))
-        } else {
-            MenuItem::disabled("run_cmd", tr_key(lang, "startup.ctx.run_cmd"))
-        },
+        MenuItem::item_with_icon(
+            "open_exe",
+            tr_key(lang, "startup.ctx.open_exe"),
+            Icon::font("\u{E8E5}"),
+        )
+        .enabled(has_exe),
+        MenuItem::item_with_icon(
+            "open_link",
+            tr_key(lang, "startup.ctx.open_link"),
+            Icon::font("\u{E838}"),
+        )
+        .enabled(has_link),
+        MenuItem::item_with_icon(
+            "run_cmd",
+            tr_key(lang, "startup.ctx.run_cmd"),
+            Icon::font("\u{E768}"),
+        )
+        .enabled(has_cmd),
         MenuItem::separator("sep1"),
-        MenuItem::item("copy", tr_key(lang, "startup.ctx.copy")),
-        MenuItem::item("backup", tr_key(lang, "startup.ctx.backup")),
+        MenuItem::item_with_icon(
+            "copy",
+            tr_key(lang, "startup.ctx.copy"),
+            Icon::font("\u{E8C8}"),
+        ),
+        MenuItem::item_with_icon(
+            "backup",
+            tr_key(lang, "startup.ctx.backup"),
+            Icon::font("\u{E74E}"),
+        ),
         MenuItem::separator("sep2"),
-        if can_move_reg {
-            MenuItem::item("move_reg", tr_key(lang, "startup.ctx.move_reg"))
-        } else {
-            MenuItem::disabled("move_reg", tr_key(lang, "startup.ctx.move_reg"))
-        },
-        if can_all_users {
-            MenuItem::item(
-                "toggle_all_users",
-                if entry.all_users {
-                    format!("✓ {}", tr_key(lang, "startup.ctx.all_users"))
-                } else {
-                    tr_key(lang, "startup.ctx.all_users").to_string()
-                },
-            )
-        } else {
-            MenuItem::disabled("toggle_all_users", tr_key(lang, "startup.ctx.all_users"))
-        },
+        MenuItem::item_with_icon(
+            "move_reg",
+            tr_key(lang, "startup.ctx.move_reg"),
+            Icon::font("\u{E8DE}"),
+        )
+        .enabled(can_move_reg),
+        MenuItem::item_with_icon(
+            "toggle_all_users",
+            if entry.all_users {
+                format!("✓ {}", tr_key(lang, "startup.ctx.all_users"))
+            } else {
+                tr_key(lang, "startup.ctx.all_users").to_string()
+            },
+            Icon::font("\u{E716}"),
+        )
+        .enabled(can_all_users),
         MenuItem::separator("sep3"),
-        MenuItem::item(
+        MenuItem::item_with_icon(
             "toggle_enabled",
             if !entry.disabled {
                 format!("✓ {}", tr_key(lang, "startup.ctx.enabled"))
             } else {
                 tr_key(lang, "startup.ctx.enabled").to_string()
             },
+            Icon::font("\u{E73E}"),
         ),
-        if !entry.is_protected {
-            MenuItem::item("delete", tr_key(lang, "startup.ctx.delete"))
-        } else {
-            MenuItem::disabled(
-                "delete",
+        MenuItem::item_with_icon(
+            "delete",
+            if !entry.is_protected {
+                tr_key(lang, "startup.ctx.delete").to_string()
+            } else {
                 format!(
                     "{} ({})",
                     tr_key(lang, "startup.ctx.delete"),
                     tr_key(lang, "common.protected")
-                ),
-            )
-        },
+                )
+            },
+            Icon::font("\u{E74D}"),
+        )
+        .enabled(!entry.is_protected),
     ];
 
     Menu::new(items, move |key: Key| {
@@ -387,11 +518,43 @@ fn render_entries_page(
     search_placeholder: &str,
     on_search: Callback<Rc<str>>,
     filter_chips: Vec<View>,
+    scope_selector: Option<View>,
     loading_msg: &str,
     empty_msg: &str,
 ) -> View {
     let lang = app.lang();
     let shown_count = snapshot.len();
+    let mut header_right: Vec<View> = Vec::new();
+    if let Some(sel) = scope_selector {
+        header_right.push(sel);
+    }
+    header_right.push(
+        ToggleSwitch::new()
+            .off_content(tr_key(lang, "startup.show_protected"))
+            .on_content(tr_key(lang, "startup.show_protected"))
+            .is_on(app.show_protected_startups)
+            .on_toggled(context.callback(Message::ToggleShowProtectedStartups))
+            .into(),
+    );
+    header_right.push(
+        ProgressRing::new()
+            .width(18.0)
+            .height(18.0)
+            .is_active(is_scanning)
+            .into(),
+    );
+    header_right.push(
+        Button::new()
+            .content(if app.startups_scanning {
+                tr_key(lang, "common.scanning")
+            } else {
+                tr_key(lang, "startup.btn.refresh")
+            })
+            .is_enabled(!app.startups_scanning)
+            .on_click(context.message(Message::RefreshStartups))
+            .into(),
+    );
+
     let header = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .column_spacing(12.0)
@@ -421,27 +584,7 @@ fn render_entries_page(
                 .orientation(Orientation::Horizontal)
                 .spacing(12.0)
                 .vertical_alignment(VerticalAlignment::Center)
-                .children((
-                    ToggleSwitch::new()
-                        .off_content(tr_key(lang, "startup.show_protected"))
-                        .on_content(tr_key(lang, "startup.show_protected"))
-                        .is_on(app.show_protected_startups)
-                        .on_toggled(
-                            context.callback(Message::ToggleShowProtectedStartups),
-                        ),
-                    ProgressRing::new()
-                        .width(18.0)
-                        .height(18.0)
-                        .is_active(is_scanning),
-                    Button::new()
-                        .content(if app.startups_scanning {
-                            tr_key(lang, "common.scanning")
-                        } else {
-                            tr_key(lang, "startup.btn.refresh")
-                        })
-                        .is_enabled(!app.startups_scanning)
-                        .on_click(context.message(Message::RefreshStartups)),
-                )),
+                .children(header_right),
         ));
 
     let filter_bar = Grid::new()

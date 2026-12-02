@@ -1,26 +1,69 @@
 //! Native WinUI 3 MenuBar, CommandBar toolbar, and row/treemap context Menu builders.
 
 use crate::state::{BulkUninstallerApp, Message};
-use bcu_core::tr_key;
+use bcu_core::{tr_key, AppEntry};
 use windows_reactor::*;
 
-fn opt_item(key: &str, label: &str, enabled: bool) -> MenuItem {
-    if enabled {
-        MenuItem::item(key, label)
-    } else {
-        MenuItem::disabled(key, label)
-    }
+static SEARCH_PNG_GOOGLE: &[u8] = include_bytes!("../assets/search/google.png");
+static SEARCH_PNG_ALTERNATIVETO: &[u8] = include_bytes!("../assets/search/alternativeto.png");
+static SEARCH_PNG_SLANT: &[u8] = include_bytes!("../assets/search/slant.png");
+static SEARCH_PNG_FOSSHUB: &[u8] = include_bytes!("../assets/search/fosshub.png");
+static SEARCH_PNG_SOURCEFORGE: &[u8] = include_bytes!("../assets/search/sourceforge.png");
+static SEARCH_PNG_GITHUB: &[u8] = include_bytes!("../assets/search/github.png");
+static SEARCH_PNG_FILEHIPPO: &[u8] = include_bytes!("../assets/search/filehippo.png");
+
+fn brand_icon(bytes: &'static [u8]) -> Icon {
+    Icon::image_data(EncodedImage::from_static(bytes))
+}
+
+fn opt_icon_item(key: &str, label: &str, glyph: &str, enabled: bool) -> MenuItem {
+    MenuItem::item_with_icon(key, label, Icon::font(glyph)).enabled(enabled)
 }
 
 fn toggle_item(key: &str, label: &str, checked: bool) -> MenuItem {
-    MenuItem::item(
-        key,
-        if checked {
-            format!("✓ {label}")
-        } else {
-            label.to_string()
-        },
+    let item = MenuItem::item(key, label);
+    if checked {
+        item.icon(Icon::font("\u{E73E}"))
+    } else {
+        item
+    }
+}
+
+fn search_online_submenu(lang: &str, enabled: bool) -> MenuItem {
+    MenuItem::submenu(
+        "search_sub",
+        tr_key(lang, "ctx.app.search_online"),
+        [
+            MenuItem::item_with_icon("search_google", "Google", brand_icon(SEARCH_PNG_GOOGLE))
+                .enabled(enabled),
+            MenuItem::item_with_icon(
+                "search_alternativeto",
+                "AlternativeTo",
+                brand_icon(SEARCH_PNG_ALTERNATIVETO),
+            )
+            .enabled(enabled),
+            MenuItem::item_with_icon("search_slant", "Slant", brand_icon(SEARCH_PNG_SLANT))
+                .enabled(enabled),
+            MenuItem::separator("s_sep1"),
+            MenuItem::item_with_icon("search_fosshub", "FossHub", brand_icon(SEARCH_PNG_FOSSHUB))
+                .enabled(enabled),
+            MenuItem::item_with_icon(
+                "search_sourceforge",
+                "SourceForge",
+                brand_icon(SEARCH_PNG_SOURCEFORGE),
+            )
+            .enabled(enabled),
+            MenuItem::item_with_icon("search_github", "GitHub", brand_icon(SEARCH_PNG_GITHUB))
+                .enabled(enabled),
+            MenuItem::item_with_icon(
+                "search_filehippo",
+                "FileHippo",
+                brand_icon(SEARCH_PNG_FILEHIPPO),
+            )
+            .enabled(enabled),
+        ],
     )
+    .enabled(enabled)
 }
 
 pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUninstallerApp>) -> View {
@@ -38,6 +81,7 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
     let has_url = first.is_some_and(|a| a.about_url.as_deref().is_some_and(|u| !u.is_empty()));
     let has_modify =
         first.is_some_and(|a| a.modify_path.as_deref().is_some_and(|s| !s.trim().is_empty()));
+    let has_guid = first.is_some_and(|a| a.bundle_provider_key.as_deref().is_some_and(|g| !g.trim().is_empty()));
     let has_store = sel_apps
         .iter()
         .any(|a| a.uninstaller_kind == bcu_core::UninstallerType::StoreApp);
@@ -52,26 +96,32 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
     };
 
     let file_menu = make_menu(vec![
-        MenuItem::item("reload", format!("{} (F5)", tr_key(lang, "menu.view.reload"))),
+        MenuItem::item_with_icon(
+            "reload",
+            format!("{} (F5)", tr_key(lang, "menu.view.reload")),
+            Icon::font("\u{E72C}"),
+        ),
         MenuItem::separator("f_sep1"),
-        MenuItem::item("open_bcul", tr_key(lang, "menu.file.open_bcul")),
-        MenuItem::item("save_bcul", tr_key(lang, "menu.file.save_bcul")),
-        MenuItem::item("save_default_bcul", tr_key(lang, "menu.file.save_default_bcul")),
+        MenuItem::item_with_icon("open_bcul", tr_key(lang, "menu.file.open_bcul"), Icon::font("\u{E838}")),
+        MenuItem::item_with_icon("save_bcul", tr_key(lang, "menu.file.save_bcul"), Icon::font("\u{E74E}")),
+        MenuItem::item_with_icon("save_default_bcul", tr_key(lang, "menu.file.save_default_bcul"), Icon::font("\u{E74E}")),
         MenuItem::separator("f_sep2"),
-        opt_item(
+        opt_icon_item(
             "export_json",
             &format!("{} (JSON)", tr_key(lang, "menu.file.export_selected")),
+            "\u{EDE1}",
             has_sel,
         ),
-        MenuItem::item("export_xml", tr_key(lang, "menu.file.export_xml")),
-        opt_item("export_bat", tr_key(lang, "menu.file.export_batch"), has_sel),
-        opt_item(
+        MenuItem::item_with_icon("export_xml", tr_key(lang, "menu.file.export_xml"), Icon::font("\u{EDE1}")),
+        opt_icon_item("export_bat", tr_key(lang, "menu.file.export_batch"), "\u{E756}", has_sel),
+        opt_icon_item(
             "export_ps1",
             tr_key(lang, "menu.file.export_store_ps"),
+            "\u{E756}",
             has_store,
         ),
         MenuItem::separator("f_sep3"),
-        MenuItem::item("exit", tr_key(lang, "menu.file.exit")),
+        MenuItem::item_with_icon("exit", tr_key(lang, "menu.file.exit"), Icon::font("\u{E7E8}")),
     ]);
 
     let view_menu = make_menu(vec![
@@ -93,125 +143,128 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
             "presets",
             tr_key(lang, "menu.view.quick_filters"),
             [
-                MenuItem::item("preset_default", tr_key(lang, "menu.view.filter_default")),
-                MenuItem::item("preset_basic", tr_key(lang, "menu.view.filter_basic")),
-                MenuItem::item("preset_sys", tr_key(lang, "menu.view.filter_syscomp")),
-                MenuItem::item("preset_all", tr_key(lang, "menu.view.filter_everything")),
-                MenuItem::item("preset_startup", tr_key(lang, "menu.view.filter_startup")),
-                MenuItem::item("preset_browsers", tr_key(lang, "menu.view.filter_browsers")),
+                MenuItem::item_with_icon("preset_default", tr_key(lang, "menu.view.filter_default"), Icon::font("\u{E71C}")),
+                MenuItem::item_with_icon("preset_basic", tr_key(lang, "menu.view.filter_basic"), Icon::font("\u{E71D}")),
+                MenuItem::item_with_icon("preset_sys", tr_key(lang, "menu.view.filter_syscomp"), Icon::font("\u{E90F}")),
+                MenuItem::item_with_icon("preset_all", tr_key(lang, "menu.view.filter_everything"), Icon::font("\u{E8A9}")),
+                MenuItem::item_with_icon("preset_startup", tr_key(lang, "menu.view.filter_startup"), Icon::font("\u{E7E8}")),
+                MenuItem::item_with_icon("preset_browsers", tr_key(lang, "menu.view.filter_browsers"), Icon::font("\u{E774}")),
             ],
         ),
         MenuItem::separator("qf_sep1"),
-        MenuItem::item("cat_tweaks", tr_key(lang, "menu.view.filter_tweaks")),
-        MenuItem::item("cat_orphans", tr_key(lang, "menu.view.filter_unreg")),
-        MenuItem::item("cat_updates", tr_key(lang, "menu.view.filter_updates")),
-        MenuItem::item("cat_invalid", tr_key(lang, "legend.invalid")),
-        MenuItem::item("cat_winfeatures", tr_key(lang, "menu.view.filter_features")),
-        MenuItem::item("cat_store", tr_key(lang, "menu.view.filter_store")),
+        MenuItem::item_with_icon("cat_tweaks", tr_key(lang, "menu.view.filter_tweaks"), Icon::font("\u{E90F}")),
+        MenuItem::item_with_icon("cat_orphans", tr_key(lang, "menu.view.filter_unreg"), Icon::font("\u{E7BA}")),
+        MenuItem::item_with_icon("cat_updates", tr_key(lang, "menu.view.filter_updates"), Icon::font("\u{E895}")),
+        MenuItem::item_with_icon("cat_invalid", tr_key(lang, "legend.invalid"), Icon::font("\u{E783}")),
+        MenuItem::item_with_icon("cat_winfeatures", tr_key(lang, "menu.view.filter_features"), Icon::font("\u{E74C}")),
+        MenuItem::item_with_icon("cat_store", tr_key(lang, "menu.view.filter_store"), Icon::font("\u{E719}")),
     ]);
 
     let basic_ops_menu = make_menu(vec![
-        opt_item(
+        opt_icon_item(
             "uninstall",
             &format!("{} (Del)", tr_key(lang, "menu.tools.uninstall")),
+            "\u{E74D}",
             has_sel,
         ),
-        opt_item(
+        opt_icon_item(
             "quiet",
             &format!("{} (Shift+Del)", tr_key(lang, "menu.tools.quiet_uninstall")),
+            "\u{E945}",
             has_sel,
         ),
-        opt_item("modify", tr_key(lang, "menu.tools.modify"), one_sel && has_modify),
+        opt_icon_item("modify", tr_key(lang, "menu.tools.modify"), "\u{E70F}", one_sel && has_modify),
         MenuItem::separator("b_sep1"),
         MenuItem::submenu(
             "copy_sub",
             tr_key(lang, "menu.edit.copy_clip"),
             [
-                MenuItem::item("copy_advanced", tr_key(lang, "ctx.app.copy_adv")),
-                MenuItem::item("copy_full", tr_key(lang, "ctx.app.copy_full")),
-                MenuItem::item("copy_name", tr_key(lang, "ctx.app.copy_name")),
-                MenuItem::item("copy_guid", tr_key(lang, "ctx.app.copy_guid")),
-                MenuItem::item("copy_reg", tr_key(lang, "ctx.app.copy_reg")),
-                MenuItem::item("copy_uninstall", tr_key(lang, "ctx.app.copy_uninst")),
+                MenuItem::item_with_icon("copy_advanced", tr_key(lang, "ctx.app.copy_adv"), Icon::font("\u{E8C8}")),
+                MenuItem::separator("bc_sep1"),
+                MenuItem::item_with_icon("copy_full", tr_key(lang, "ctx.app.copy_full"), Icon::font("\u{E8C8}")),
+                MenuItem::item_with_icon("copy_name", tr_key(lang, "ctx.app.copy_name"), Icon::font("\u{E8A5}")),
+                opt_icon_item("copy_guid", tr_key(lang, "ctx.app.copy_guid"), "\u{E8D7}", has_guid),
+                opt_icon_item("copy_reg", tr_key(lang, "ctx.app.copy_reg"), "\u{E8AC}", has_reg),
+                MenuItem::item_with_icon("copy_uninstall", tr_key(lang, "ctx.app.copy_uninst"), Icon::font("\u{E756}")),
             ],
-        ),
+        )
+        .enabled(has_sel),
         MenuItem::submenu(
             "open_sub",
             tr_key(lang, "ctx.app.open_sub"),
             [
-                opt_item(
+                opt_icon_item(
                     "open_install_dir",
                     tr_key(lang, "ctx.app.open_install"),
+                    "\u{E8B7}",
                     one_sel && has_install,
                 ),
-                opt_item(
+                opt_icon_item(
                     "open_uninstaller_dir",
                     tr_key(lang, "ctx.app.open_uninst"),
+                    "\u{E838}",
                     one_sel && has_uninst,
                 ),
-                opt_item(
+                opt_icon_item(
                     "open_source_dir",
                     tr_key(lang, "ctx.app.open_source"),
+                    "\u{E8F4}",
                     one_sel && has_source,
                 ),
             ],
-        ),
-        opt_item("open_web", tr_key(lang, "ctx.app.open_web"), one_sel && has_url),
-        MenuItem::submenu(
-            "search_sub",
-            tr_key(lang, "ctx.app.search_online"),
-            [
-                MenuItem::item("search_google", "Google"),
-                MenuItem::item("search_alternativeto", "AlternativeTo.net"),
-                MenuItem::item("search_github", "GitHub.com"),
-                MenuItem::item("search_fosshub", "FossHub.com"),
-            ],
-        ),
+        )
+        .enabled(one_sel && (has_install || has_uninst || has_source)),
+        opt_icon_item("open_web", tr_key(lang, "ctx.app.open_web"), "\u{E774}", one_sel && has_url),
+        search_online_submenu(lang, has_sel),
+        opt_icon_item("rate", tr_key(lang, "ctx.app.rate"), "\u{E734}", has_sel),
         MenuItem::separator("b_sep2"),
-        opt_item("edit_note", tr_key(lang, "menu.edit.edit_note"), has_sel),
-        opt_item(
+        opt_icon_item("edit_note", tr_key(lang, "menu.edit.edit_note"), "\u{E70F}", has_sel),
+        opt_icon_item(
             "properties",
             &format!("{} (Alt+Enter)", tr_key(lang, "ctx.app.properties")),
+            "\u{E946}",
             has_sel,
         ),
     ]);
 
     let adv_ops_menu = make_menu(vec![
-        opt_item("manual", tr_key(lang, "menu.tools.scan_junk_selected"), has_sel),
-        opt_item("force_uninstall", tr_key(lang, "menu.tools.force_delete"), has_sel),
+        opt_icon_item("manual", tr_key(lang, "ctx.app.manual_uninstall"), "\u{EA99}", has_sel),
+        opt_icon_item("force_uninstall", tr_key(lang, "menu.tools.force_delete"), "\u{E74D}", has_sel),
         MenuItem::separator("a_sep1"),
-        opt_item("open_regedit", tr_key(lang, "ctx.app.open_regedit"), one_sel && has_reg),
-        opt_item("rename_key", tr_key(lang, "menu.tools.rename_reg"), one_sel && has_reg),
-        opt_item(
+        opt_icon_item("open_regedit", tr_key(lang, "ctx.app.open_regedit"), "\u{E8D7}", one_sel && has_reg),
+        opt_icon_item("rename_key", tr_key(lang, "menu.tools.rename_reg"), "\u{E8AC}", one_sel && has_reg),
+        opt_icon_item("delete_reg", tr_key(lang, "ctx.app.delete_reg"), "\u{E74D}", has_sel && has_reg),
+        opt_icon_item(
             "take_ownership",
             tr_key(lang, "menu.tools.take_ownership"),
+            "\u{E72E}",
             one_sel && (has_install || has_uninst),
         ),
         MenuItem::separator("a_sep2"),
-        opt_item("bcul_include", tr_key(lang, "menu.edit.include"), has_sel),
-        opt_item("bcul_exclude", tr_key(lang, "menu.edit.exclude"), has_sel),
+        opt_icon_item("bcul_include", tr_key(lang, "menu.edit.include"), "\u{E710}", has_sel),
+        opt_icon_item("bcul_exclude", tr_key(lang, "menu.edit.exclude"), "\u{E711}", has_sel),
     ]);
 
     let tools_menu = make_menu(vec![
-        MenuItem::item("target_window", tr_key(lang, "menu.tools.target")),
+        MenuItem::item_with_icon("target_window", tr_key(lang, "menu.tools.target"), Icon::font("\u{E71E}")),
         MenuItem::separator("t_sep1"),
-        MenuItem::item("tool_startup", tr_key(lang, "menu.tools.startup_mgr")),
-        MenuItem::item("tool_services", tr_key(lang, "nav.services")),
-        MenuItem::item("tool_tasks", tr_key(lang, "nav.tasks")),
-        MenuItem::item("tool_bho", tr_key(lang, "nav.bho")),
-        MenuItem::item("tool_leftovers", tr_key(lang, "menu.tools.clean_pf")),
+        MenuItem::item_with_icon("tool_startup", tr_key(lang, "menu.tools.startup_mgr"), Icon::font("\u{E7E8}")),
+        MenuItem::item_with_icon("tool_services", tr_key(lang, "nav.services"), Icon::font("\u{E90F}")),
+        MenuItem::item_with_icon("tool_tasks", tr_key(lang, "nav.tasks"), Icon::font("\u{E823}")),
+        MenuItem::item_with_icon("tool_bho", tr_key(lang, "nav.bho"), Icon::font("\u{E774}")),
+        MenuItem::item_with_icon("tool_leftovers", tr_key(lang, "menu.tools.clean_pf"), Icon::font("\u{EA99}")),
         MenuItem::separator("t_sep2"),
-        MenuItem::item("tool_cleanmgr", tr_key(lang, "menu.tools.disk_cleanup")),
-        MenuItem::item("tool_appwiz", tr_key(lang, "menu.tools.programs_features")),
-        MenuItem::item("tool_rstrui", tr_key(lang, "menu.tools.sys_restore")),
+        MenuItem::item_with_icon("tool_cleanmgr", tr_key(lang, "menu.tools.disk_cleanup"), Icon::font("\u{EDA2}")),
+        MenuItem::item_with_icon("tool_appwiz", tr_key(lang, "menu.tools.programs_features"), Icon::font("\u{E71D}")),
+        MenuItem::item_with_icon("tool_rstrui", tr_key(lang, "menu.tools.sys_restore"), Icon::font("\u{E777}")),
         MenuItem::separator("t_sep3"),
-        MenuItem::item("first_start", tr_key(lang, "menu.help.wizard")),
-        MenuItem::item("tool_settings", tr_key(lang, "menu.tools.settings")),
+        MenuItem::item_with_icon("first_start", tr_key(lang, "menu.help.wizard"), Icon::font("\u{E8F1}")),
+        MenuItem::item_with_icon("tool_settings", tr_key(lang, "menu.tools.settings"), Icon::font("\u{E713}")),
     ]);
 
     let help_menu = make_menu(vec![
-        MenuItem::item("first_start", tr_key(lang, "menu.help.wizard")),
-        MenuItem::item("about", tr_key(lang, "menu.help.about")),
+        MenuItem::item_with_icon("first_start", tr_key(lang, "menu.help.wizard"), Icon::font("\u{E8F1}")),
+        MenuItem::item_with_icon("about", tr_key(lang, "menu.help.about"), Icon::font("\u{E946}")),
     ]);
 
     MenuBar::new()
@@ -392,59 +445,188 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
         .into()
 }
 
-fn build_context_menu_items(advanced_mode: bool, lang: &str) -> Vec<MenuItem> {
+struct ContextSelMeta {
+    has_sel: bool,
+    one_sel: bool,
+    can_uninstall: bool,
+    can_quiet: bool,
+    can_manual: bool,
+    has_guid: bool,
+    has_reg: bool,
+    has_uninstall_str: bool,
+    has_install: bool,
+    has_uninst: bool,
+    has_source: bool,
+    has_url: bool,
+    executables: Vec<String>,
+}
+
+impl ContextSelMeta {
+    fn from_apps(sel: &[&AppEntry]) -> Self {
+        let has_sel = !sel.is_empty();
+        let one_sel = sel.len() == 1;
+        let first = sel.first().copied();
+        let can_uninstall = sel.iter().any(|a| a.uninstall_possible());
+        let can_quiet = sel.iter().any(|a| a.quiet_uninstall_possible());
+        let can_manual = sel.iter().any(|a| {
+            a.is_valid
+                || a.is_registered
+                || a.uninstall_possible()
+                || a.install_location.is_some()
+                || a.uninstaller_location.is_some()
+        });
+        let has_guid = sel
+            .iter()
+            .any(|a| a.bundle_provider_key.as_deref().is_some_and(|g| !g.trim().is_empty()));
+        let has_reg = sel.iter().any(|a| a.registry_path.is_some());
+        let has_uninstall_str = sel.iter().any(|a| a.uninstall_possible());
+        let has_install = sel.iter().any(|a| a.install_location.is_some());
+        let has_uninst = sel
+            .iter()
+            .any(|a| a.uninstaller_full_filename.is_some() || a.uninstaller_location.is_some());
+        let has_source = sel.iter().any(|a| a.install_source.is_some());
+        let has_url = sel
+            .iter()
+            .any(|a| a.about_url.as_deref().is_some_and(|u| !u.trim().is_empty()));
+        let executables: Vec<String> = if one_sel {
+            first
+                .map(|a| {
+                    a.sorted_executables
+                        .iter()
+                        .take(10)
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        Self {
+            has_sel,
+            one_sel,
+            can_uninstall,
+            can_quiet,
+            can_manual,
+            has_guid,
+            has_reg,
+            has_uninstall_str,
+            has_install,
+            has_uninst,
+            has_source,
+            has_url,
+            executables,
+        }
+    }
+}
+
+fn build_context_menu_items(meta: &ContextSelMeta, advanced_mode: bool, lang: &str) -> Vec<MenuItem> {
+    let run_items: Vec<MenuItem> = meta
+        .executables
+        .iter()
+        .enumerate()
+        .map(|(idx, exe)| {
+            MenuItem::item_with_icon(
+                format!("run_exec::{idx}"),
+                exe.as_str(),
+                Icon::font("\u{E768}"),
+            )
+        })
+        .collect();
+    let has_run = !run_items.is_empty();
+
+    let msi_enabled = meta.one_sel && meta.has_guid;
+    let msi_sub = MenuItem::submenu(
+        "msi_sub",
+        tr_key(lang, "ctx.app.msi_sub"),
+        [
+            opt_icon_item("msi_i", tr_key(lang, "ctx.app.msi_i"), "\u{E896}", msi_enabled),
+            opt_icon_item("msi_x", tr_key(lang, "ctx.app.msi_x"), "\u{E74D}", msi_enabled),
+            opt_icon_item("msi_q", tr_key(lang, "ctx.app.msi_q"), "\u{E945}", msi_enabled),
+        ],
+    )
+    .enabled(msi_enabled);
+
     let mut items = vec![
-        MenuItem::item("uninstall", tr_key(lang, "ctx.app.uninstall")),
-        MenuItem::item("quiet", tr_key(lang, "ctx.app.quiet_uninstall")),
-        MenuItem::item("force_uninstall", tr_key(lang, "ctx.app.force_delete")),
-        MenuItem::item("manual", tr_key(lang, "ctx.app.scan_junk")),
-        MenuItem::separator("c_sep1"),
+        opt_icon_item(
+            "uninstall",
+            tr_key(lang, "ctx.app.uninstall"),
+            "\u{E74D}",
+            meta.can_uninstall || meta.has_sel,
+        ),
+        opt_icon_item(
+            "quiet",
+            tr_key(lang, "ctx.app.quiet_uninstall"),
+            "\u{E945}",
+            meta.can_quiet,
+        ),
+        opt_icon_item(
+            "manual",
+            tr_key(lang, "ctx.app.manual_uninstall"),
+            "\u{EA99}",
+            meta.can_manual || meta.has_sel,
+        ),
+        msi_sub,
     ];
     if advanced_mode {
-        items.push(MenuItem::item("bcul_include", tr_key(lang, "ctx.app.include")));
-        items.push(MenuItem::item("bcul_exclude", tr_key(lang, "ctx.app.exclude")));
-        items.push(MenuItem::separator("c_sep2"));
+        items.push(MenuItem::separator("c_sep_adv"));
+        items.push(opt_icon_item("bcul_exclude", tr_key(lang, "ctx.app.exclude"), "\u{E711}", meta.has_sel));
+        items.push(opt_icon_item("bcul_include", tr_key(lang, "ctx.app.include"), "\u{E710}", meta.has_sel));
     }
     items.extend([
+        MenuItem::separator("c_sep1"),
+        MenuItem::submenu("run_sub", tr_key(lang, "ctx.app.run"), run_items).enabled(has_run),
+        MenuItem::separator("c_sep2"),
         MenuItem::submenu(
             "copy_sub",
             tr_key(lang, "ctx.app.copy_sub"),
             [
-                MenuItem::item("copy_advanced", tr_key(lang, "ctx.app.copy_adv")),
-                MenuItem::item("copy_full", tr_key(lang, "ctx.app.copy_full")),
-                MenuItem::item("copy_name", tr_key(lang, "ctx.app.copy_name")),
-                MenuItem::item("copy_guid", tr_key(lang, "ctx.app.copy_guid")),
-                MenuItem::item("copy_reg", tr_key(lang, "ctx.app.copy_reg")),
-                MenuItem::item("copy_uninstall", tr_key(lang, "ctx.app.copy_uninst")),
+                opt_icon_item("copy_advanced", tr_key(lang, "ctx.app.copy_adv"), "\u{E8C8}", meta.has_sel),
+                MenuItem::separator("cp_sep1"),
+                opt_icon_item("copy_full", tr_key(lang, "ctx.app.copy_full"), "\u{E8C8}", meta.has_sel),
+                opt_icon_item("copy_name", tr_key(lang, "ctx.app.copy_name"), "\u{E8A5}", meta.has_sel),
+                opt_icon_item("copy_guid", tr_key(lang, "ctx.app.copy_guid"), "\u{E8D7}", meta.has_guid),
+                opt_icon_item("copy_reg", tr_key(lang, "ctx.app.copy_reg"), "\u{E8AC}", meta.has_reg),
+                opt_icon_item(
+                    "copy_uninstall",
+                    tr_key(lang, "ctx.app.copy_uninst"),
+                    "\u{E756}",
+                    meta.has_uninstall_str,
+                ),
             ],
-        ),
+        )
+        .enabled(meta.has_sel),
+        opt_icon_item("delete_reg", tr_key(lang, "ctx.app.delete_reg"), "\u{E74D}", meta.has_reg),
+        opt_icon_item("rename_key", tr_key(lang, "ctx.app.rename_reg"), "\u{E8AC}", meta.one_sel && meta.has_reg),
         MenuItem::separator("c_sep3"),
         MenuItem::submenu(
             "open_sub",
             tr_key(lang, "ctx.app.open_sub"),
             [
-                MenuItem::item("open_install_dir", tr_key(lang, "ctx.app.open_install")),
-                MenuItem::item("open_uninstaller_dir", tr_key(lang, "ctx.app.open_uninst")),
-                MenuItem::item("open_source_dir", tr_key(lang, "ctx.app.open_source")),
+                opt_icon_item("open_install_dir", tr_key(lang, "ctx.app.open_install"), "\u{E8B7}", meta.has_install),
+                opt_icon_item("open_uninstaller_dir", tr_key(lang, "ctx.app.open_uninst"), "\u{E838}", meta.has_uninst),
+                opt_icon_item("open_source_dir", tr_key(lang, "ctx.app.open_source"), "\u{E8F4}", meta.has_source),
             ],
-        ),
-        MenuItem::item("open_regedit", tr_key(lang, "ctx.app.open_regedit")),
-        MenuItem::item("rename_key", tr_key(lang, "ctx.app.rename_reg")),
-        MenuItem::item("take_ownership", tr_key(lang, "ctx.app.take_ownership")),
-        MenuItem::item("open_web", tr_key(lang, "ctx.app.open_web")),
+        )
+        .enabled(meta.has_install || meta.has_uninst || meta.has_source),
+        opt_icon_item("open_web", tr_key(lang, "ctx.app.open_web"), "\u{E774}", meta.has_url),
+        search_online_submenu(lang, meta.has_sel),
+        opt_icon_item("rate", tr_key(lang, "ctx.app.rate"), "\u{E734}", meta.has_sel),
         MenuItem::separator("c_sep4"),
-        MenuItem::item("edit_note", tr_key(lang, "ctx.app.edit_note")),
-        MenuItem::item("properties", tr_key(lang, "ctx.app.properties")),
+        opt_icon_item("edit_note", tr_key(lang, "ctx.app.edit_note"), "\u{E70F}", meta.has_sel),
+        MenuItem::separator("c_sep5"),
+        opt_icon_item("properties", tr_key(lang, "ctx.app.properties"), "\u{E946}", meta.has_sel),
     ]);
     items
 }
 
 pub fn build_table_context_menu(
+    selected_apps: &[&AppEntry],
     advanced_mode: bool,
     lang: &str,
     sender: LocalSender<Message>,
 ) -> Menu {
-    Menu::new(build_context_menu_items(advanced_mode, lang), move |key: Key| {
+    let meta = ContextSelMeta::from_apps(selected_apps);
+    Menu::new(build_context_menu_items(&meta, advanced_mode, lang), move |key: Key| {
         if let Some(action) = key_to_str(&key) {
             let _ = sender.send(Message::RunMenuAction(action.to_string()));
         }
@@ -452,12 +634,14 @@ pub fn build_table_context_menu(
 }
 
 pub fn build_row_context_menu(
-    app_id: String,
+    app: &AppEntry,
     advanced_mode: bool,
     lang: &str,
     sender: LocalSender<Message>,
 ) -> Menu {
-    Menu::new(build_context_menu_items(advanced_mode, lang), move |key: Key| {
+    let app_id = app.id.clone();
+    let meta = ContextSelMeta::from_apps(&[app]);
+    Menu::new(build_context_menu_items(&meta, advanced_mode, lang), move |key: Key| {
         if let Some(action) = key_to_str(&key) {
             let _ = sender.send(Message::RunRowAction {
                 app_id: app_id.clone(),

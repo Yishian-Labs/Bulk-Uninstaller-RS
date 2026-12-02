@@ -361,7 +361,12 @@ pub fn build_table_and_treemap(
                         .content(
                             ItemsRepeater::new()
                                 .virtual_source(virtual_rows)
-                                .menu(build_table_context_menu(advanced_mode, lang, sender)),
+                                .menu(build_table_context_menu(
+                                    &app.effective_selected_apps(None),
+                                    advanced_mode,
+                                    lang,
+                                    sender,
+                                )),
                         ),
                 )),
         );
@@ -564,12 +569,16 @@ fn build_treemap_card(
                 });
 
             if is_sel {
-                tile.tooltip(tip).menu(build_row_context_menu(
-                    r.item.id,
-                    app.advanced_mode,
-                    app.lang(),
-                    sender.clone(),
-                ))
+                if let Some(&full_app) = by_id.get(r.item.id.as_str()) {
+                    tile.tooltip(tip).menu(build_row_context_menu(
+                        full_app,
+                        app.advanced_mode,
+                        app.lang(),
+                        sender.clone(),
+                    ))
+                } else {
+                    tile.tooltip(tip)
+                }
             } else {
                 tile.tooltip(tip)
             }

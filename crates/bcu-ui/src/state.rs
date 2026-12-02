@@ -4,7 +4,7 @@ use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
     discover_installed_apps_progressive, export_apps_xml, export_batch_script, export_store_ps1,
     format_clipboard_template, format_kb, sort_app_indices_with_groups,
-    system_prefers_dark_mode, tr_key, win32, AppEntry, AppField, AppSettings, BasicFilterState,
+    system_prefers_dark_mode, tr_fmt, tr_key, win32, AppEntry, AppField, AppSettings, BasicFilterState,
     ComparisonMethod, ConfidenceLevel, DiscoveryConfig, DoubleClickAction, Filter, FilterCondition,
     FilterPreset, RowCategoryColor, SavedWindowPlacement, SortColumn, ThemePreference,
     TreemapRect, UninstallList, UninstallerType, YesNoAsk,
@@ -95,6 +95,13 @@ pub enum ActiveDialog {
     UninstallProgress,
     JunkReview,
     FirstStart,
+    RateApps {
+        ids: Vec<String>,
+        score: u8,
+    },
+    ConfirmDeleteReg {
+        ids: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,6 +161,50 @@ impl TaskStateFilter {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnifiedManagerScope {
+    #[default]
+    All,
+    Startup,
+    Services,
+    Tasks,
+    BrowserHelpers,
+}
+
+impl UnifiedManagerScope {
+    pub const ALL: [Self; 5] = [
+        Self::All,
+        Self::Startup,
+        Self::Services,
+        Self::Tasks,
+        Self::BrowserHelpers,
+    ];
+
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::All => "mgr.scope.all",
+            Self::Startup => "nav.startup",
+            Self::Services => "nav.services",
+            Self::Tasks => "nav.tasks",
+            Self::BrowserHelpers => "nav.bho",
+        };
+        tr_key(lang, key)
+    }
+
+    pub fn matches(self, kind: StartupKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::Startup => matches!(
+                kind,
+                StartupKind::RunRegistry | StartupKind::RunOnceRegistry | StartupKind::StartupFolder
+            ),
+            Self::Services => kind == StartupKind::WindowsService,
+            Self::Tasks => kind == StartupKind::ScheduledTask,
+            Self::BrowserHelpers => kind == StartupKind::BrowserHelper,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SettingOp {
     SetLanguageCode(String),
@@ -205,6 +256,7 @@ pub enum SettingOp {
     CreateRegBackups(bool),
     FeedbackNagNeverShow(bool),
     DpiAware(bool),
+    SeparateManagerTabs(bool),
     ShowTweaks(bool),
     AdvancedMode(bool),
     SendStatistics(bool),
@@ -343,6 +395,9 @@ pub enum Message {
     CopyWithTemplate,
     OpenAbout,
     CloseDialog,
+    RateScoreChanged(u8),
+    ConfirmRateApps,
+    ConfirmDeleteRegistryEntries,
     RunMenuAction(String),
     RunRowAction { app_id: String, action: String },
 
@@ -390,6 +445,8 @@ pub enum Message {
     TaskFilterChanged(TaskStateFilter),
     BhoSearchChanged(String),
     BhoFilterChanged(TaskStateFilter),
+    UnifiedScopeChanged(UnifiedManagerScope),
+    UnifiedSearchChanged(String),
     SortStartupBy(StartupSortColumn),
     ToggleShowProtectedStartups(bool),
     SelectStartup(String),
@@ -498,6 +555,8 @@ pub struct BulkUninstallerApp {
     pub task_filter: TaskStateFilter,
     pub bho_search: String,
     pub bho_filter: TaskStateFilter,
+    pub unified_manager_scope: UnifiedManagerScope,
+    pub unified_manager_search: String,
     pub startup_sort_col: StartupSortColumn,
     pub startup_sort_asc: bool,
     pub show_protected_startups: bool,
@@ -510,6 +569,8 @@ pub struct BulkUninstallerApp {
     pub task_snapshot_rev: u64,
     pub bho_entries_snapshot: Rc<Vec<StartupEntryItem>>,
     pub bho_snapshot_rev: u64,
+    pub unified_entries_snapshot: Rc<Vec<StartupEntryItem>>,
+    pub unified_snapshot_rev: u64,
 
     pub junk_nodes: Vec<JunkNode>,
     pub junk_nodes_snapshot: Rc<Vec<(usize, JunkNode)>>,
@@ -648,6 +709,8 @@ impl BulkUninstallerApp {
             task_filter: TaskStateFilter::All,
             bho_search: String::new(),
             bho_filter: TaskStateFilter::All,
+            unified_manager_scope: UnifiedManagerScope::All,
+            unified_manager_search: String::new(),
             startup_sort_col: StartupSortColumn::Name,
             startup_sort_asc: true,
             show_protected_startups: settings.show_protected_startups,
@@ -660,6 +723,8 @@ impl BulkUninstallerApp {
             task_snapshot_rev: 1,
             bho_entries_snapshot: Rc::new(Vec::new()),
             bho_snapshot_rev: 1,
+            unified_entries_snapshot: Rc::new(Vec::new()),
+            unified_snapshot_rev: 1,
             junk_nodes: Vec::new(),
             junk_nodes_snapshot: Rc::new(Vec::new()),
             junk_snapshot_rev: 1,
@@ -881,6 +946,24 @@ impl BulkUninstallerApp {
             item.kind == StartupKind::BrowserHelper && self.bho_filter.matches(item.disabled)
         });
         self.bho_snapshot_rev = self.bho_snapshot_rev.wrapping_add(1);
+
+        self.unified_entries_snapshot =
+            self.filter_and_sort_startups(&self.unified_manager_search, |item| {
+                match self.unified_manager_scope {
+                    UnifiedManagerScope::All => true,
+                    UnifiedManagerScope::Startup => self.startup_kind_filter.matches(item.kind),
+                    UnifiedManagerScope::Services => self.service_filter.matches(item),
+                    UnifiedManagerScope::Tasks => {
+                        item.kind == StartupKind::ScheduledTask
+                            && self.task_filter.matches(item.disabled)
+                    }
+                    UnifiedManagerScope::BrowserHelpers => {
+                        item.kind == StartupKind::BrowserHelper
+                            && self.bho_filter.matches(item.disabled)
+                    }
+                }
+            });
+        self.unified_snapshot_rev = self.unified_snapshot_rev.wrapping_add(1);
     }
 
     pub fn recompute_junk_snapshot(&mut self) {
@@ -1053,7 +1136,21 @@ impl BulkUninstallerApp {
                     TABLE_HOVERED.store(false, Ordering::Relaxed);
                 }
                 match sec {
-                    NavSection::Startup | NavSection::Services | NavSection::BrowserHelpers => {
+                    NavSection::Startup => {
+                        if !self.startups_loaded && !self.startups_scanning {
+                            self.trigger_startup_scan(context);
+                        } else if !self.settings.separate_manager_tabs
+                            && matches!(
+                                self.unified_manager_scope,
+                                UnifiedManagerScope::All | UnifiedManagerScope::Tasks
+                            )
+                            && !self.scheduled_tasks_loaded
+                            && !self.scheduled_tasks_scanning
+                        {
+                            self.trigger_scheduled_tasks_scan(context);
+                        }
+                    }
+                    NavSection::Services | NavSection::BrowserHelpers => {
                         if !self.startups_loaded && !self.startups_scanning {
                             self.trigger_startup_scan(context);
                         }
@@ -1186,13 +1283,17 @@ impl BulkUninstallerApp {
                     .map(|&i| self.apps[i].id.clone())
                     .collect();
                 self.list_revision = self.list_revision.wrapping_add(1);
-                self.status_note = format!("Selected all {} visible apps", self.selected_ids.len());
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "status.sel_all",
+                    &[&self.selected_ids.len().to_string()],
+                );
             }
             Message::DeselectAll => {
                 self.selected_ids.clear();
                 self.primary_selected_id = None;
                 self.list_revision = self.list_revision.wrapping_add(1);
-                self.status_note = "Selection cleared".to_string();
+                self.status_note = tr_key(self.lang(), "status.sel_none").to_string();
             }
             Message::InvertSelection => {
                 let visible: HashSet<String> = self
@@ -1208,7 +1309,11 @@ impl BulkUninstallerApp {
                 }
                 self.selected_ids = next;
                 self.list_revision = self.list_revision.wrapping_add(1);
-                self.status_note = format!("Inverted selection ({} selected)", self.selected_ids.len());
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "status.sel_inv",
+                    &[&self.selected_ids.len().to_string()],
+                );
             }
             Message::SortBy(col) => {
                 if self.sort_col == col {
@@ -1319,9 +1424,10 @@ impl BulkUninstallerApp {
                 ) {
                     self.trigger_scan(context);
                 }
-                self.status_note = format!(
-                    "Preset applied ({} applications shown)",
-                    self.filtered_indices.len()
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "status.preset_applied",
+                    &[&self.filtered_indices.len().to_string()],
                 );
             }
             Message::EnterAdvancedFiltering => {
@@ -1343,9 +1449,13 @@ impl BulkUninstallerApp {
                 self.recompute_filtered();
             }
             Message::OpenBculFile => {
+                let lang = self.lang();
                 if let Some(path) = win32::pick_open_file(
-                    "Open BCUninstaller Uninstall List (.bcul)",
-                    &[("Uninstall Lists (*.bcul)", "*.bcul"), ("All Files", "*.*")],
+                    tr_key(lang, "bcul.open_title"),
+                    &[
+                        (tr_key(lang, "bcul.file_filter"), "*.bcul"),
+                        (tr_key(lang, "dlg.all_files"), "*.*"),
+                    ],
                 ) {
                     if let Ok(xml) = std::fs::read_to_string(&path) {
                         if let Some(list) = UninstallList::from_bcul_xml(&xml) {
@@ -1360,21 +1470,30 @@ impl BulkUninstallerApp {
                                 .first()
                                 .and_then(|f| (!f.conditions.is_empty()).then_some(0));
                             self.recompute_filtered();
-                            self.status_note = format!("Loaded {}", path.display());
+                            self.status_note = tr_fmt(
+                                self.lang(),
+                                "bcul.loaded_file",
+                                &[&path.display().to_string()],
+                            );
                         }
                     }
                 }
             }
             Message::SaveBculFile => {
+                let lang = self.lang();
                 if let Some(path) = win32::pick_save_file(
-                    "Save Uninstall List (.bcul)",
+                    tr_key(lang, "bcul.save_title"),
                     "bcul",
                     "UninstallList.bcul",
-                    &[("Uninstall Lists (*.bcul)", "*.bcul")],
+                    &[(tr_key(lang, "bcul.file_filter"), "*.bcul")],
                 ) {
                     let xml = self.advanced_list.to_bcul_xml();
                     if std::fs::write(&path, xml).is_ok() {
-                        self.status_note = format!("Saved {}", path.display());
+                        self.status_note = tr_fmt(
+                            self.lang(),
+                            "bcul.saved_file",
+                            &[&path.display().to_string()],
+                        );
                     }
                 }
             }
@@ -1411,7 +1530,7 @@ impl BulkUninstallerApp {
             Message::AddEmptyBculFilter => {
                 let n = self.advanced_list.filters.len() + 1;
                 self.advanced_list.filters.push(Filter {
-                    name: format!("Filter {n}"),
+                    name: tr_fmt(self.lang(), "bcul.filter_prefix", &[&n.to_string()]),
                     exclude: false,
                     enabled: true,
                     conditions: vec![FilterCondition::default()],
@@ -1422,9 +1541,13 @@ impl BulkUninstallerApp {
                 self.recompute_filtered();
             }
             Message::AddFromBculFile => {
+                let lang = self.lang();
                 if let Some(path) = win32::pick_open_file(
-                    tr_key(self.lang(), "bcul.open"),
-                    &[("Uninstall Lists (*.bcul)", "*.bcul"), ("All Files", "*.*")],
+                    tr_key(lang, "bcul.open"),
+                    &[
+                        (tr_key(lang, "bcul.file_filter"), "*.bcul"),
+                        (tr_key(lang, "dlg.all_files"), "*.*"),
+                    ],
                 ) {
                     if let Ok(xml) = std::fs::read_to_string(&path) {
                         if let Some(list) = UninstallList::from_bcul_xml(&xml) {
@@ -1441,7 +1564,11 @@ impl BulkUninstallerApp {
                                     .and_then(|f| (!f.conditions.is_empty()).then_some(0));
                             }
                             self.recompute_filtered();
-                            self.status_note = format!("+{added} <- {}", path.display());
+                            self.status_note = tr_fmt(
+                                self.lang(),
+                                "bcul.added_from_file",
+                                &[&added.to_string(), &path.display().to_string()],
+                            );
                         }
                     }
                 }
@@ -1613,7 +1740,11 @@ impl BulkUninstallerApp {
                 ) {
                     if let Ok(json) = serde_json::to_string_pretty(&sel) {
                         if std::fs::write(&path, json).is_ok() {
-                            self.status_note = format!("{} -> {}", sel.len(), path.display());
+                            self.status_note = tr_fmt(
+                                self.lang(),
+                                "status.exported_to",
+                                &[&sel.len().to_string(), &path.display().to_string()],
+                            );
                         }
                     }
                 }
@@ -1630,29 +1761,37 @@ impl BulkUninstallerApp {
                     tr_key(self.lang(), "menu.file.export_xml"),
                     "xml",
                     "applications.xml",
-                    &[("XML Files (*.xml)", "*.xml")],
+                    &[("XML (*.xml)", "*.xml")],
                 ) {
                     let xml = export_apps_xml(&sel);
                     if std::fs::write(&path, xml).is_ok() {
-                        self.status_note = format!("{} -> {}", sel.len(), path.display());
+                        self.status_note = tr_fmt(
+                            self.lang(),
+                            "status.exported_to",
+                            &[&sel.len().to_string(), &path.display().to_string()],
+                        );
                     }
                 }
             }
             Message::ExportSelectedBatch => {
                 let sel = self.effective_selected_apps(None);
                 if sel.is_empty() {
-                    self.status_note = "Select at least one application to export".to_string();
+                    self.status_note = tr_key(self.lang(), "status.select_one_export").to_string();
                     return;
                 }
                 if let Some(path) = win32::pick_save_file(
-                    "Export Batch Uninstall Script (.bat)",
+                    tr_key(self.lang(), "menu.file.export_batch"),
                     "bat",
                     "uninstall_batch.bat",
-                    &[("Batch Scripts (*.bat)", "*.bat")],
+                    &[("Batch (*.bat)", "*.bat")],
                 ) {
                     let bat = export_batch_script(&sel);
                     if std::fs::write(&path, bat).is_ok() {
-                        self.status_note = format!("Saved batch script to {}", path.display());
+                        self.status_note = tr_fmt(
+                            self.lang(),
+                            "status.saved_batch",
+                            &[&path.display().to_string()],
+                        );
                     }
                 }
             }
@@ -1663,18 +1802,22 @@ impl BulkUninstallerApp {
                     .filter(|a| a.uninstaller_kind == UninstallerType::StoreApp)
                     .collect();
                 if sel.is_empty() {
-                    self.status_note = "Select at least one Store App first".to_string();
+                    self.status_note = tr_key(self.lang(), "status.select_one_store").to_string();
                     return;
                 }
                 if let Some(path) = win32::pick_save_file(
-                    "Create PowerShell Store App Removal Script (.ps1)",
+                    tr_key(self.lang(), "menu.file.export_store_ps"),
                     "ps1",
                     "remove_store_apps.ps1",
-                    &[("PowerShell Scripts (*.ps1)", "*.ps1")],
+                    &[("PowerShell (*.ps1)", "*.ps1")],
                 ) {
                     let ps1 = export_store_ps1(&sel);
                     if std::fs::write(&path, ps1).is_ok() {
-                        self.status_note = format!("Saved PowerShell script to {}", path.display());
+                        self.status_note = tr_fmt(
+                            self.lang(),
+                            "status.saved_ps1",
+                            &[&path.display().to_string()],
+                        );
                     }
                 }
             }
@@ -1758,13 +1901,20 @@ impl BulkUninstallerApp {
                                 entry.certificate.label_i18n(lang),
                             );
                             if !reg_values.is_empty() {
-                                txt.push_str("\r\n--- Registry Values ---\r\n");
+                                txt.push_str(&format!(
+                                    "\r\n--- {} ---\r\n",
+                                    tr_key(lang, "props.reg_values")
+                                ));
                                 for (k, v) in reg_values {
                                     txt.push_str(&format!("{k}\t{v}\r\n"));
                                 }
                             }
                             if std::fs::write(&path, txt).is_ok() {
-                                self.status_note = format!("Saved {}", path.display());
+                                self.status_note = tr_fmt(
+                                    lang,
+                                    "bcul.saved_file",
+                                    &[&path.display().to_string()],
+                                );
                             }
                         }
                     }
@@ -1806,10 +1956,18 @@ impl BulkUninstallerApp {
                                 app.registry_key_name = Some(new_leaf.trim().to_string());
                             }
                             self.recompute_filtered();
-                            self.status_note = format!("Renamed registry key -> {new_full}");
+                            self.status_note = tr_fmt(
+                                self.lang(),
+                                "status.renamed_key",
+                                &[&new_full],
+                            );
                         }
                         Err(e) => {
-                            self.status_note = format!("Rename failed: {e}");
+                            self.status_note = tr_fmt(
+                                self.lang(),
+                                "status.rename_failed",
+                                &[&e],
+                            );
                         }
                     }
                     self.dialog = ActiveDialog::None;
@@ -1838,7 +1996,11 @@ impl BulkUninstallerApp {
                 }
                 self.dialog = ActiveDialog::None;
                 self.list_revision = self.list_revision.wrapping_add(1);
-                self.status_note = format!("Updated custom note on {} app(s)", ids.len());
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "status.updated_notes",
+                    &[&ids.len().to_string()],
+                );
             }
             Message::OpenClipboardTemplate => {
                 self.dialog = ActiveDialog::ClipboardTemplate;
@@ -1851,12 +2013,84 @@ impl BulkUninstallerApp {
                     .map(|a| format_clipboard_template(a, &self.clipboard_template_draft))
                     .collect();
                 if !lines.is_empty() && win32::copy_text_to_clipboard(&lines.join("\r\n")) {
-                    self.status_note = format!("Copied {} formatted row(s) to clipboard", lines.len());
+                    self.status_note = tr_fmt(
+                        self.lang(),
+                        "status.copied_rows",
+                        &[&lines.len().to_string()],
+                    );
                 }
                 self.dialog = ActiveDialog::None;
             }
             Message::OpenAbout => self.dialog = ActiveDialog::About,
             Message::CloseDialog => self.dialog = ActiveDialog::None,
+            Message::RateScoreChanged(score) => {
+                if let ActiveDialog::RateApps { score: cur, .. } = &mut self.dialog {
+                    *cur = score.clamp(1, 5);
+                }
+            }
+            Message::ConfirmRateApps => {
+                let req = if let ActiveDialog::RateApps { ids, score } = &self.dialog {
+                    Some((ids.clone(), *score))
+                } else {
+                    None
+                };
+                if let Some((ids, score)) = req {
+                    for id in &ids {
+                        if let Some(app) = self.apps.iter().find(|a| &a.id == id) {
+                            let key = app
+                                .rating_id
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&app.display_name)
+                                .to_string();
+                            self.settings.app_ratings.insert(key, score);
+                        }
+                    }
+                    let _ = self.settings.save();
+                    self.dialog = ActiveDialog::None;
+                    self.status_note = tr_fmt(
+                        self.lang(),
+                        "dlg.rate.saved",
+                        &[&ids.len().to_string()],
+                    );
+                }
+            }
+            Message::ConfirmDeleteRegistryEntries => {
+                let ids = if let ActiveDialog::ConfirmDeleteReg { ids } = &self.dialog {
+                    ids.clone()
+                } else {
+                    Vec::new()
+                };
+                let bdir = self
+                    .settings
+                    .create_reg_backups
+                    .then(|| self.settings.effective_backup_dir());
+                let mut deleted = 0usize;
+                let mut deleted_ids: HashSet<String> = HashSet::new();
+                for id in &ids {
+                    if let Some(app) = self.apps.iter().find(|a| &a.id == id) {
+                        if let Some(reg) = app.registry_path.as_deref() {
+                            if win32::delete_registry_key_full(reg, bdir.as_deref()).is_ok() {
+                                deleted += 1;
+                                deleted_ids.insert(id.clone());
+                            }
+                        }
+                    }
+                }
+                if !deleted_ids.is_empty() {
+                    self.apps.retain(|a| !deleted_ids.contains(&a.id));
+                    for id in &deleted_ids {
+                        self.selected_ids.remove(id);
+                    }
+                    self.recompute_filtered();
+                }
+                self.dialog = ActiveDialog::None;
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "status.deleted_reg",
+                    &[&deleted.to_string()],
+                );
+            }
             Message::RunMenuAction(act) => self.execute_action(None, &act, context),
             Message::RunRowAction { app_id, action } => {
                 self.execute_action(Some(app_id), &action, context);
@@ -1870,7 +2104,8 @@ impl BulkUninstallerApp {
             }
             Message::StartWindowCaptureCountdown => {
                 self.target_state.countdown_secs = 3;
-                self.target_state.captured_window = Some("Move mouse over target window (3s)...".to_string());
+                self.target_state.captured_window =
+                    Some(tr_fmt(self.lang(), "target.move_mouse", &["3"]));
                 self.capture_timer =
                     Some(context.set_timeout(Duration::from_secs(1), Message::WindowCaptureTick));
             }
@@ -1883,25 +2118,27 @@ impl BulkUninstallerApp {
                 if self.target_state.countdown_secs > 0 {
                     let s = self.target_state.countdown_secs;
                     self.target_state.captured_window =
-                        Some(format!("Move mouse over target window ({s}s)..."));
+                        Some(tr_fmt(self.lang(), "target.move_mouse", &[&s.to_string()]));
                     self.capture_timer =
                         Some(context.set_timeout(Duration::from_secs(1), Message::WindowCaptureTick));
                 } else {
                     self.capture_timer = None;
+                    let lang = self.lang();
                     if let Some(info) = capture_window_under_cursor(std::process::id()) {
                         let path_str = info
                             .exe_path
                             .as_ref()
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_default();
-                        self.target_state.captured_window = Some(format!(
-                            "Captured: {} (PID {})",
-                            if info.window_title.is_empty() {
-                                "Untitled Window"
-                            } else {
-                                &info.window_title
-                            },
-                            info.pid
+                        let win_title = if info.window_title.is_empty() {
+                            tr_key(lang, "target.untitled")
+                        } else {
+                            &info.window_title
+                        };
+                        self.target_state.captured_window = Some(tr_fmt(
+                            lang,
+                            "target.captured",
+                            &[win_title, &info.pid.to_string()],
                         ));
                         self.target_state.path_draft = path_str.clone();
                         if !path_str.is_empty() {
@@ -1910,14 +2147,18 @@ impl BulkUninstallerApp {
                         }
                     } else {
                         self.target_state.captured_window =
-                            Some("Could not capture an external window under cursor.".to_string());
+                            Some(tr_key(lang, "target.capture_failed").to_string());
                     }
                 }
             }
             Message::PickTargetExecutable => {
+                let lang = self.lang();
                 if let Some(p) = win32::pick_open_file(
-                    "Select Program Executable or Shortcut",
-                    &[("Executables & Shortcuts (*.exe;*.lnk)", "*.exe;*.lnk"), ("All Files", "*.*")],
+                    tr_key(lang, "target.pick_exe_title"),
+                    &[
+                        (tr_key(lang, "target.pick_exe_filter"), "*.exe;*.lnk"),
+                        (tr_key(lang, "dlg.all_files"), "*.*"),
+                    ],
                 ) {
                     let s = p.to_string_lossy().to_string();
                     self.target_state.path_draft = s;
@@ -1925,7 +2166,8 @@ impl BulkUninstallerApp {
                 }
             }
             Message::PickTargetFolder => {
-                if let Some(p) = win32::pick_folder("Select Application Installation Folder") {
+                let lang = self.lang();
+                if let Some(p) = win32::pick_folder(tr_key(lang, "target.pick_dir_title")) {
                     let s = p.to_string_lossy().to_string();
                     self.target_state.path_draft = s;
                     self.target_state.match_result = Some(resolve_target_path(&p, &self.apps));
@@ -2006,7 +2248,11 @@ impl BulkUninstallerApp {
                 let pids: Vec<u32> = self.wizard.running_processes.iter().map(|p| p.pid).collect();
                 let killed = terminate_processes(&pids);
                 self.refresh_wizard_running_processes();
-                self.status_note = format!("Terminated {killed} running process(es).");
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "status.killed_procs",
+                    &[&killed.to_string()],
+                );
             }
             Message::StartBulkUninstall => {
                 if self.wizard.entries.is_empty() {
@@ -2115,9 +2361,13 @@ impl BulkUninstallerApp {
                     self.handle_message(Message::StartScan, context);
                     if !post_targets.is_empty() {
                         let title = if post_targets.len() == 1 {
-                            format!("Leftovers for {}", post_targets[0].display_name)
+                            tr_fmt(self.lang(), "leftovers.title_app", &[&post_targets[0].display_name])
                         } else {
-                            format!("Leftovers for {} uninstalled apps", post_targets.len())
+                            tr_fmt(
+                                self.lang(),
+                                "leftovers.title_apps",
+                                &[&post_targets.len().to_string()],
+                            )
                         };
                         self.trigger_junk_scan_for(post_targets, true, title, context);
                     }
@@ -2141,7 +2391,11 @@ impl BulkUninstallerApp {
                 self.startups = items;
                 self.recompute_startup_snapshots();
                 self.list_revision = self.list_revision.wrapping_add(1);
-                self.status_note = format!("Loaded {total} startup entries & services.");
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "startup.loaded_count",
+                    &[&total.to_string()],
+                );
             }
             Message::ScheduledTasksCompleted(mut tasks, app_flags) => {
                 self.scheduled_tasks_scanning = false;
@@ -2158,7 +2412,11 @@ impl BulkUninstallerApp {
                 let task_count = tasks.len();
                 self.startups.append(&mut tasks);
                 self.recompute_startup_snapshots();
-                self.status_note = format!("Added {task_count} scheduled task(s).");
+                self.status_note = tr_fmt(
+                    self.lang(),
+                    "startup.added_tasks",
+                    &[&task_count.to_string()],
+                );
             }
             Message::StartupSearchChanged(s) => {
                 self.startup_search = s;
@@ -2192,6 +2450,21 @@ impl BulkUninstallerApp {
                 self.bho_filter = f;
                 self.recompute_startup_snapshots();
             }
+            Message::UnifiedScopeChanged(scope) => {
+                self.unified_manager_scope = scope;
+                if matches!(scope, UnifiedManagerScope::All | UnifiedManagerScope::Tasks)
+                    && self.startups_loaded
+                    && !self.scheduled_tasks_loaded
+                    && !self.scheduled_tasks_scanning
+                {
+                    self.trigger_scheduled_tasks_scan(context);
+                }
+                self.recompute_startup_snapshots();
+            }
+            Message::UnifiedSearchChanged(s) => {
+                self.unified_manager_search = s;
+                self.recompute_startup_snapshots();
+            }
             Message::SortStartupBy(col) => {
                 if self.startup_sort_col == col {
                     self.startup_sort_asc = !self.startup_sort_asc;
@@ -2214,10 +2487,12 @@ impl BulkUninstallerApp {
                     self.service_snapshot_rev = self.service_snapshot_rev.wrapping_add(1);
                     self.task_snapshot_rev = self.task_snapshot_rev.wrapping_add(1);
                     self.bho_snapshot_rev = self.bho_snapshot_rev.wrapping_add(1);
+                    self.unified_snapshot_rev = self.unified_snapshot_rev.wrapping_add(1);
                 }
             }
             Message::StartupContextAction { id, action } => {
                 self.startup_selected_id = Some(id.clone());
+                let lang = self.lang();
                 match action.as_str() {
                     "open_exe" => {
                         if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
@@ -2233,9 +2508,16 @@ impl BulkUninstallerApp {
                         if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
                             match run_startup_command(entry) {
                                 Ok(()) => {
-                                    self.status_note = format!("Launched '{}'", entry.program_name);
+                                    self.status_note = tr_fmt(
+                                        lang,
+                                        "status.launched_run",
+                                        &[&entry.program_name],
+                                    );
                                 }
-                                Err(e) => self.status_note = format!("Launch failed: {e}"),
+                                Err(e) => {
+                                    self.status_note =
+                                        tr_fmt(lang, "status.launch_failed", &[&e]);
+                                }
                             }
                         }
                     }
@@ -2246,7 +2528,7 @@ impl BulkUninstallerApp {
                                 entry.program_name, entry.publisher, entry.command
                             );
                             win32::copy_text_to_clipboard(&line);
-                            self.status_note = "Copied startup entry to clipboard.".to_string();
+                            self.status_note = tr_key(lang, "startup.copied").to_string();
                         }
                     }
                     "backup" => {
@@ -2255,10 +2537,16 @@ impl BulkUninstallerApp {
                             match backup_startup_entry(entry, &bdir) {
                                 Ok(path) => {
                                     win32::reveal_in_explorer(&path);
-                                    self.status_note =
-                                        format!("Backup saved to {}", path.display());
+                                    self.status_note = tr_fmt(
+                                        lang,
+                                        "startup.backup_ok",
+                                        &[&path.display().to_string()],
+                                    );
                                 }
-                                Err(e) => self.status_note = format!("Backup failed: {e}"),
+                                Err(e) => {
+                                    self.status_note =
+                                        tr_fmt(lang, "startup.backup_err", &[&e]);
+                                }
                             }
                         }
                     }
@@ -2268,10 +2556,11 @@ impl BulkUninstallerApp {
                                 Ok(()) => {
                                     let name = entry.program_name.clone();
                                     self.recompute_startup_snapshots();
-                                    self.status_note =
-                                        format!("Moved '{name}' to Registry Run key.");
+                                    self.status_note = tr_fmt(lang, "startup.moved_reg", &[&name]);
                                 }
-                                Err(e) => self.status_note = format!("Move failed: {e}"),
+                                Err(e) => {
+                                    self.status_note = tr_fmt(lang, "startup.move_err", &[&e]);
+                                }
                             }
                         }
                     }
@@ -2282,12 +2571,24 @@ impl BulkUninstallerApp {
                                 Ok(()) => {
                                     let name = entry.program_name.clone();
                                     self.recompute_startup_snapshots();
-                                    self.status_note = format!(
-                                        "Set '{name}' scope to {}",
-                                        if next { "All Users" } else { "Current User" }
+                                    let scope_lbl = tr_key(
+                                        lang,
+                                        if next {
+                                            "startup.scope_all"
+                                        } else {
+                                            "startup.scope_user"
+                                        },
+                                    );
+                                    self.status_note = tr_fmt(
+                                        lang,
+                                        "startup.scope_set",
+                                        &[&name, scope_lbl],
                                     );
                                 }
-                                Err(e) => self.status_note = format!("Scope change failed: {e}"),
+                                Err(e) => {
+                                    self.status_note =
+                                        tr_fmt(lang, "startup.scope_err", &[&e]);
+                                }
                             }
                         }
                     }
@@ -2302,6 +2603,7 @@ impl BulkUninstallerApp {
             }
             Message::ToggleStartupEnabled(id) => {
                 self.startup_selected_id = Some(id.clone());
+                let lang = self.lang();
                 if let Some(entry) = self.startups.iter_mut().find(|e| e.id == id) {
                     let target_enable = entry.disabled;
                     match set_startup_enabled(entry, target_enable) {
@@ -2323,19 +2625,25 @@ impl BulkUninstallerApp {
                             }
                             let msg_name = entry.program_name.clone();
                             self.recompute_startup_snapshots();
-                            self.status_note = format!(
-                                "{} '{}'",
-                                if target_enable { "Enabled" } else { "Disabled" },
-                                msg_name
+                            let state_lbl = tr_key(
+                                lang,
+                                if target_enable {
+                                    "startup.filter.enabled"
+                                } else {
+                                    "startup.filter.disabled"
+                                },
                             );
+                            self.status_note =
+                                tr_fmt(lang, "startup.toggled", &[state_lbl, &msg_name]);
                         }
                         Err(e) => {
-                            self.status_note = format!("Toggle failed: {e}");
+                            self.status_note = tr_fmt(lang, "startup.toggle_err", &[&e]);
                         }
                     }
                 }
             }
             Message::ToggleServiceRunning { service_name, start } => {
+                let lang = self.lang();
                 match toggle_service_state(&service_name, start) {
                     Ok(()) => {
                         for entry in &mut self.startups {
@@ -2344,13 +2652,23 @@ impl BulkUninstallerApp {
                             }
                         }
                         self.recompute_startup_snapshots();
-                        self.status_note = format!(
-                            "{} service '{}'",
-                            if start { "Started" } else { "Stopped" },
-                            service_name
+                        let state_lbl = tr_key(
+                            lang,
+                            if start {
+                                "startup.status.running"
+                            } else {
+                                "startup.status.stopped"
+                            },
+                        );
+                        self.status_note = tr_fmt(
+                            lang,
+                            "startup.service_changed",
+                            &[state_lbl, &service_name],
                         );
                     }
-                    Err(e) => self.status_note = format!("Service control failed: {e}"),
+                    Err(e) => {
+                        self.status_note = tr_fmt(lang, "startup.service_err", &[&e]);
+                    }
                 }
             }
             Message::OpenStartupLoc(id) => {
@@ -2359,6 +2677,7 @@ impl BulkUninstallerApp {
                 }
             }
             Message::DeleteStartupEntry(id) => {
+                let lang = self.lang();
                 if let Some(idx) = self.startups.iter().position(|e| e.id == id) {
                     let bdir = self.settings.effective_backup_dir();
                     match delete_startup_entry(&self.startups[idx], Some(&bdir)) {
@@ -2366,12 +2685,10 @@ impl BulkUninstallerApp {
                             let name = self.startups[idx].program_name.clone();
                             self.startups.remove(idx);
                             self.recompute_startup_snapshots();
-                            self.status_note = format!(
-                                "Deleted startup entry '{name}' (backup saved if registry-backed)."
-                            );
+                            self.status_note = tr_fmt(lang, "startup.deleted", &[&name]);
                         }
                         Err(e) => {
-                            self.status_note = format!("Delete startup failed: {e}");
+                            self.status_note = tr_fmt(lang, "startup.delete_err", &[&e]);
                         }
                     }
                 }
@@ -2382,10 +2699,12 @@ impl BulkUninstallerApp {
                 if self.junk_scanning {
                     return;
                 }
+                let lang = self.lang();
                 self.junk_scanning = true;
                 self.junk_last_report = None;
                 self.junk_selected_detail_idx = None;
-                self.status_note = "Scanning Program Files for orphaned leftovers...".to_string();
+                self.status_note = tr_key(lang, "leftovers.scanning_pf").to_string();
+                let orphan_title = tr_key(lang, "leftovers.orphan_pf_title").to_string();
                 let raw_apps = self.apps.clone();
                 context.spawn_background(move |_cancel| {
                     Self::set_bg_thread_below_normal();
@@ -2393,7 +2712,7 @@ impl BulkUninstallerApp {
                     Message::JunkScanCompleted {
                         nodes,
                         open_modal: false,
-                        title: "Program Files Orphan Folders".to_string(),
+                        title: orphan_title,
                     }
                 });
             }
@@ -2404,13 +2723,15 @@ impl BulkUninstallerApp {
                     .cloned()
                     .collect();
                 if targets.is_empty() {
-                    self.status_note = "Select at least one application to scan for leftovers.".to_string();
+                    self.status_note =
+                        tr_key(self.lang(), "status.select_one_first").to_string();
                     return;
                 }
+                let lang = self.lang();
                 let title = if targets.len() == 1 {
-                    format!("Junk & Leftovers — {}", targets[0].display_name)
+                    tr_fmt(lang, "leftovers.title_app", &[&targets[0].display_name])
                 } else {
-                    format!("Junk & Leftovers — {} applications", targets.len())
+                    tr_fmt(lang, "leftovers.title_apps", &[&targets.len().to_string()])
                 };
                 self.trigger_junk_scan_for(targets, open_modal, title, context);
             }
@@ -2428,10 +2749,12 @@ impl BulkUninstallerApp {
                 self.junk_last_report = None;
                 self.recompute_junk_snapshot();
                 if count == 0 {
-                    self.status_note = "Junk scan complete: no leftover items found.".to_string();
+                    self.status_note = tr_key(self.lang(), "leftovers.scan_none").to_string();
                 } else {
-                    self.status_note = format!(
-                        "Found {count} leftover item(s) ({pre_sel} pre-selected by confidence)."
+                    self.status_note = tr_fmt(
+                        self.lang(),
+                        "leftovers.scan_found",
+                        &[&count.to_string(), &pre_sel.to_string()],
                     );
                     if open_modal {
                         self.dialog = ActiveDialog::JunkReview;
@@ -2487,28 +2810,35 @@ impl BulkUninstallerApp {
                     selected
                 };
                 let reg_text = export_junk_reg_backup(&targets);
+                let lang = self.lang();
                 if reg_text.is_empty() {
-                    self.status_note = "No registry junk entries to export.".to_string();
+                    self.status_note = tr_key(lang, "leftovers.no_reg").to_string();
                 } else if let Some(path) = win32::pick_save_file(
-                    "Export Registry Backup (.reg)",
+                    tr_key(lang, "leftovers.export_reg_title"),
                     "reg",
                     "bcu_junk_backup.reg",
-                    &[("Windows Registry File (*.reg)", "*.reg")],
+                    &[(tr_key(lang, "leftovers.reg_filter"), "*.reg")],
                 ) {
                     match std::fs::write(&path, reg_text) {
                         Ok(()) => {
-                            self.status_note =
-                                format!("Exported .reg backup to {}", path.display());
+                            self.status_note = tr_fmt(
+                                lang,
+                                "leftovers.export_reg_ok",
+                                &[&path.display().to_string()],
+                            );
                         }
-                        Err(e) => self.status_note = format!("Backup export failed: {e}"),
+                        Err(e) => {
+                            self.status_note = tr_fmt(lang, "leftovers.export_reg_err", &[&e.to_string()]);
+                        }
                     }
                 }
             }
             Message::CleanSelectedJunk => {
                 let refs: Vec<&JunkNode> =
                     self.junk_nodes.iter().filter(|n| n.selected).collect();
+                let lang = self.lang();
                 if refs.is_empty() {
-                    self.status_note = "No junk items selected for removal.".to_string();
+                    self.status_note = tr_key(lang, "leftovers.no_sel").to_string();
                     return;
                 }
                 let bdir = Self::backup_dir();
@@ -2516,16 +2846,14 @@ impl BulkUninstallerApp {
                 self.junk_nodes.retain(|n| !n.selected);
                 self.junk_selected_detail_idx = (!self.junk_nodes.is_empty()).then_some(0);
                 self.recompute_junk_snapshot();
-                self.status_note = format!(
-                    "Cleaned {} item(s) ({} freed, {} failed){}.",
-                    report.deleted_count,
-                    format_kb(report.freed_kb),
-                    report.failed_count,
-                    report
-                        .backup_reg_path
-                        .as_ref()
-                        .map(|p| format!(" • .reg backup: {}", p.display()))
-                        .unwrap_or_default()
+                self.status_note = tr_fmt(
+                    lang,
+                    "leftovers.cleaned",
+                    &[
+                        &report.deleted_count.to_string(),
+                        &format_kb(report.freed_kb),
+                        &report.failed_count.to_string(),
+                    ],
                 );
                 self.junk_last_report = Some(report);
                 if self.junk_nodes.is_empty() && self.dialog == ActiveDialog::JunkReview {
@@ -2556,7 +2884,7 @@ impl BulkUninstallerApp {
                 self.settings.first_start_completed = true;
                 let _ = self.settings.save();
                 self.dialog = ActiveDialog::None;
-                self.status_note = "Setup saved.".to_string();
+                self.status_note = tr_key(self.lang(), "fs.saved").to_string();
             }
         }
     }
@@ -2667,6 +2995,24 @@ impl BulkUninstallerApp {
             SettingOp::CreateRegBackups(v) => self.settings.create_reg_backups = v,
             SettingOp::FeedbackNagNeverShow(v) => self.settings.feedback_nag_never_show = v,
             SettingOp::DpiAware(v) => self.settings.dpi_aware = v,
+            SettingOp::SeparateManagerTabs(v) => {
+                self.settings.separate_manager_tabs = v;
+                if !v
+                    && matches!(
+                        self.section,
+                        NavSection::Services | NavSection::ScheduledTasks | NavSection::BrowserHelpers
+                    )
+                {
+                    self.unified_manager_scope = match self.section {
+                        NavSection::Services => UnifiedManagerScope::Services,
+                        NavSection::ScheduledTasks => UnifiedManagerScope::Tasks,
+                        NavSection::BrowserHelpers => UnifiedManagerScope::BrowserHelpers,
+                        _ => UnifiedManagerScope::Startup,
+                    };
+                    self.section = NavSection::Startup;
+                    self.recompute_startup_snapshots();
+                }
+            }
             SettingOp::ShowTweaks(v) => {
                 self.settings.show_tweaks = v;
                 self.basic_filter.show_tweaks = v;
@@ -2720,7 +3066,7 @@ impl BulkUninstallerApp {
 
     fn open_wizard_for_apps(&mut self, selected: Vec<AppEntry>, quiet: bool, force_delete: bool) {
         if selected.is_empty() {
-            self.status_note = "Select at least one application first.".to_string();
+            self.status_note = tr_key(self.lang(), "status.select_one_first").to_string();
             return;
         }
         let mut settings = UninstallationSettings::default();
@@ -2840,7 +3186,7 @@ impl BulkUninstallerApp {
             return;
         }
         self.startups_scanning = true;
-        self.status_note = "Scanning startup entries, scheduled tasks & services...".to_string();
+        self.status_note = tr_key(self.lang(), "startup.scanning_all").to_string();
         let mut apps_clone = self.apps.clone();
         context.spawn_background(move |_cancel| {
             Self::set_bg_thread_below_normal();
@@ -2882,7 +3228,7 @@ impl BulkUninstallerApp {
             return;
         }
         self.junk_scanning = true;
-        self.status_note = format!("Scanning leftovers for {}...", title);
+        self.status_note = tr_fmt(self.lang(), "leftovers.scanning_for", &[&title]);
         let all_apps = self.apps.clone();
         let startups_loaded = self.startups_loaded;
         let startups = self.startups.clone();
@@ -2959,7 +3305,11 @@ impl BulkUninstallerApp {
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !text.is_empty() && win32::copy_text_to_clipboard(&text.join("\r\n")) {
-                    self.status_note = format!("Copied {} item(s) to clipboard", text.len());
+                    self.status_note = tr_fmt(
+                        self.lang(),
+                        "status.copied_rows",
+                        &[&text.len().to_string()],
+                    );
                 }
             }
             "open_install_dir" => {
@@ -3015,14 +3365,107 @@ impl BulkUninstallerApp {
                     }
                 }
             }
-            "search_google" | "search_alternativeto" | "search_github" | "search_fosshub" => {
+            "msi_i" | "msi_x" | "msi_q" => {
+                let target_info = self
+                    .effective_selected_apps(target_id.as_deref())
+                    .first()
+                    .and_then(|app| {
+                        app.bundle_provider_key
+                            .as_deref()
+                            .filter(|g| !g.trim().is_empty())
+                            .map(|g| (g.to_string(), app.display_name.clone()))
+                    });
+                if let Some((guid, app_name)) = target_info {
+                    let args: Vec<&str> = match action {
+                        "msi_i" => vec!["/I", &guid],
+                        "msi_q" => vec!["/X", &guid, "/qb"],
+                        _ => vec!["/X", &guid],
+                    };
+                    let mode_flag = args[0];
+                    let _ = std::process::Command::new("msiexec.exe")
+                        .args(&args)
+                        .spawn();
+                    self.status_note = tr_fmt(
+                        self.lang(),
+                        "status.msi_started",
+                        &[mode_flag, &app_name],
+                    );
+                }
+            }
+            act if act.starts_with("run_exec::") => {
+                if let Ok(idx) = act.trim_start_matches("run_exec::").parse::<usize>() {
+                    if let Some(app) = self.effective_selected_apps(target_id.as_deref()).first() {
+                        if let Some(exe) = app.sorted_executables.get(idx) {
+                            win32::open_url_or_path(&exe.to_string_lossy());
+                            self.status_note = tr_fmt(
+                                self.lang(),
+                                "status.launched_run",
+                                &[&exe.to_string_lossy()],
+                            );
+                        }
+                    }
+                }
+            }
+            "delete_reg" => {
+                let ids: Vec<String> = self
+                    .effective_selected_apps(target_id.as_deref())
+                    .into_iter()
+                    .filter(|a| a.registry_path.is_some())
+                    .map(|a| a.id.clone())
+                    .collect();
+                if !ids.is_empty() {
+                    self.dialog = ActiveDialog::ConfirmDeleteReg { ids };
+                }
+            }
+            "rate" => {
+                let sel = self.effective_selected_apps(target_id.as_deref());
+                let ids: Vec<String> = sel.iter().map(|a| a.id.clone()).collect();
+                if !ids.is_empty() {
+                    let initial = sel
+                        .first()
+                        .and_then(|a| {
+                            let key = a
+                                .rating_id
+                                .as_deref()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&a.display_name);
+                            self.settings.app_ratings.get(key).copied()
+                        })
+                        .unwrap_or(5);
+                    self.dialog = ActiveDialog::RateApps {
+                        ids,
+                        score: initial,
+                    };
+                }
+            }
+            "search_google"
+            | "search_alternativeto"
+            | "search_slant"
+            | "search_fosshub"
+            | "search_sourceforge"
+            | "search_github"
+            | "search_filehippo" => {
                 if let Some(app) = self.effective_selected_apps(target_id.as_deref()).first() {
-                    let q = app.display_name.replace(' ', "+");
+                    let trimmed = app.display_name_trimmed();
+                    let term = if action == "search_google" || trimmed.len() <= 3 {
+                        app.display_name.as_str()
+                    } else {
+                        trimmed.as_str()
+                    };
+                    let q_plus = term.replace(' ', "+");
+                    let q_esc = term.replace(' ', "%20");
                     let url = match action {
-                        "search_alternativeto" => format!("https://alternativeto.net/browse/search/?q={q}"),
-                        "search_github" => format!("https://github.com/search?q={q}"),
-                        "search_fosshub" => format!("https://www.fosshub.com/search/{q}/"),
-                        _ => format!("https://www.google.com/search?q={q}"),
+                        "search_alternativeto" => {
+                            format!("https://alternativeto.net/browse/search/?q={q_plus}")
+                        }
+                        "search_slant" => format!("https://www.slant.co/search?query={q_esc}"),
+                        "search_fosshub" => format!("https://www.fosshub.com/search/{q_esc}"),
+                        "search_sourceforge" => {
+                            format!("https://sourceforge.net/directory/?q={q_esc}")
+                        }
+                        "search_github" => format!("https://github.com/search?q={q_plus}"),
+                        "search_filehippo" => format!("http://filehippo.com/search?q={q_plus}"),
+                        _ => format!("https://www.google.com/search?q={q_plus}"),
                     };
                     win32::open_url_or_path(&url);
                 }
@@ -3033,10 +3476,40 @@ impl BulkUninstallerApp {
             "bcul_include" => {
                 self.handle_message(Message::AddSelectedToBcul { exclude: false }, context);
             }
-            "tool_startup" => self.handle_message(Message::Navigate(NavSection::Startup), context),
-            "tool_services" => self.handle_message(Message::Navigate(NavSection::Services), context),
-            "tool_tasks" => self.handle_message(Message::Navigate(NavSection::ScheduledTasks), context),
-            "tool_bho" => self.handle_message(Message::Navigate(NavSection::BrowserHelpers), context),
+            "tool_startup" => {
+                if !self.settings.separate_manager_tabs {
+                    self.unified_manager_scope = UnifiedManagerScope::Startup;
+                    self.recompute_startup_snapshots();
+                }
+                self.handle_message(Message::Navigate(NavSection::Startup), context);
+            }
+            "tool_services" => {
+                if !self.settings.separate_manager_tabs {
+                    self.unified_manager_scope = UnifiedManagerScope::Services;
+                    self.recompute_startup_snapshots();
+                    self.handle_message(Message::Navigate(NavSection::Startup), context);
+                } else {
+                    self.handle_message(Message::Navigate(NavSection::Services), context);
+                }
+            }
+            "tool_tasks" => {
+                if !self.settings.separate_manager_tabs {
+                    self.unified_manager_scope = UnifiedManagerScope::Tasks;
+                    self.recompute_startup_snapshots();
+                    self.handle_message(Message::Navigate(NavSection::Startup), context);
+                } else {
+                    self.handle_message(Message::Navigate(NavSection::ScheduledTasks), context);
+                }
+            }
+            "tool_bho" => {
+                if !self.settings.separate_manager_tabs {
+                    self.unified_manager_scope = UnifiedManagerScope::BrowserHelpers;
+                    self.recompute_startup_snapshots();
+                    self.handle_message(Message::Navigate(NavSection::Startup), context);
+                } else {
+                    self.handle_message(Message::Navigate(NavSection::BrowserHelpers), context);
+                }
+            }
             "tool_leftovers" => {
                 self.section = NavSection::Leftovers;
                 if !self.junk_scanning && self.junk_nodes.is_empty() {
@@ -3084,12 +3557,14 @@ impl BulkUninstallerApp {
                     .cloned()
                     .collect();
                 if apps.is_empty() {
-                    self.status_note = "Select at least one application for manual junk scan.".to_string();
+                    self.status_note =
+                        tr_key(self.lang(), "status.select_one_first").to_string();
                 } else {
+                    let lang = self.lang();
                     let title = if apps.len() == 1 {
-                        format!("Manual Leftover Scan — {}", apps[0].display_name)
+                        tr_fmt(lang, "leftovers.title_app", &[&apps[0].display_name])
                     } else {
-                        format!("Manual Leftover Scan — {} apps", apps.len())
+                        tr_fmt(lang, "leftovers.title_apps", &[&apps.len().to_string()])
                     };
                     self.trigger_junk_scan_for(apps, true, title, context);
                 }
@@ -3100,7 +3575,11 @@ impl BulkUninstallerApp {
                         let _ = std::process::Command::new("cmd.exe")
                             .args(["/C", cmd])
                             .spawn();
-                        self.status_note = format!("Launched Modify for {}", app.display_name);
+                        self.status_note = tr_fmt(
+                            self.lang(),
+                            "status.launched_mod",
+                            &[&app.display_name],
+                        );
                     }
                 }
             }

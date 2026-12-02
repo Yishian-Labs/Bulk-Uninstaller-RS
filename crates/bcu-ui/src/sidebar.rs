@@ -248,6 +248,7 @@ fn adv_card(is_dark: bool, title: &str, inner: Vec<View>) -> Border {
     );
     children.extend(inner);
     Border::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
         .padding(Thickness::new(10.0, 8.0, 10.0, 10.0))
         .background(if is_dark {
             Color::argb(26, 255, 255, 255)
@@ -261,6 +262,7 @@ fn adv_card(is_dark: bool, title: &str, inner: Vec<View>) -> Border {
 }
 
 fn icon_action_btn(
+    col: i32,
     glyph: &str,
     label: Option<&str>,
     tooltip_txt: &str,
@@ -272,6 +274,7 @@ fn icon_action_btn(
         Some(lbl) => StackPanel::new()
             .orientation(Orientation::Horizontal)
             .spacing(6.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .children((
                 FontIcon::new()
@@ -287,23 +290,29 @@ fn icon_action_btn(
         None => FontIcon::new()
             .glyph(glyph)
             .font_size(13.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
             .vertical_alignment(VerticalAlignment::Center)
             .into(),
     };
     let mut btn = Button::new()
         .height(height)
-        .padding(if label.is_some() {
-            Thickness::xy(10.0, 0.0)
+        .horizontal_alignment(if label.is_some() {
+            HorizontalAlignment::Stretch
         } else {
-            Thickness::xy(8.0, 0.0)
+            HorizontalAlignment::Center
         })
+        .padding(Thickness::xy(8.0, 0.0))
         .is_enabled(enabled)
         .content(content)
         .on_click(on_click);
     if label.is_none() {
         btn = btn.min_width(height + 2.0);
     }
-    btn.tooltip(tooltip_txt)
+    Border::new()
+        .grid_column(col)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .content(btn.tooltip(tooltip_txt))
+        .into()
 }
 
 fn build_advanced_bcul_sidebar(
@@ -320,12 +329,19 @@ fn build_advanced_bcul_sidebar(
             .filter(|&ci| ci < app.advanced_list.filters[fi].conditions.len())
     });
 
-    // Top command strip (uniform heights + Filter / Add / FolderOpen / Save / Delete Fluent icons)
-    let top_row1 = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(4.0)
-        .children(vec![
+    // Top command strip (uniform heights + full-width stretched rows matching Lista del filtro card)
+    let top_row1 = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .columns([
+            GridLength::Star(1.25),
+            GridLength::Auto,
+            GridLength::STAR,
+            GridLength::Star(1.15),
+        ])
+        .column_spacing(4.0)
+        .children((
             icon_action_btn(
+                0,
                 "\u{E71C}",
                 Some(tr_key(lang, "bcul.exit_adv")),
                 tr_key(lang, "bcul.exit_adv"),
@@ -334,6 +350,7 @@ fn build_advanced_bcul_sidebar(
                 context.message(Message::ExitAdvancedFiltering),
             ),
             icon_action_btn(
+                1,
                 "\u{E710}",
                 None,
                 tr_key(lang, "bcul.add_sel_filters"),
@@ -342,6 +359,7 @@ fn build_advanced_bcul_sidebar(
                 context.message(Message::AddSelectedToBcul { exclude: false }),
             ),
             icon_action_btn(
+                2,
                 "\u{E838}",
                 Some(tr_key(lang, "bcul.open")),
                 tr_key(lang, "bcul.open"),
@@ -350,6 +368,7 @@ fn build_advanced_bcul_sidebar(
                 context.message(Message::OpenBculFile),
             ),
             icon_action_btn(
+                3,
                 "\u{E74E}",
                 Some(tr_key(lang, "bcul.save")),
                 tr_key(lang, "bcul.save"),
@@ -357,13 +376,15 @@ fn build_advanced_bcul_sidebar(
                 true,
                 context.message(Message::SaveBculFile),
             ),
-        ]);
+        ));
 
-    let top_row2 = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(4.0)
-        .children(vec![
+    let top_row2 = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .columns([GridLength::STAR, GridLength::STAR])
+        .column_spacing(4.0)
+        .children((
             icon_action_btn(
+                0,
                 "\u{E74E}",
                 Some(tr_key(lang, "bcul.save_default")),
                 tr_key(lang, "bcul.save_default"),
@@ -372,6 +393,7 @@ fn build_advanced_bcul_sidebar(
                 context.message(Message::SaveDefaultBcul),
             ),
             icon_action_btn(
+                1,
                 "\u{E74D}",
                 Some(tr_key(lang, "bcul.delete_default")),
                 tr_key(lang, "bcul.delete_default"),
@@ -379,14 +401,16 @@ fn build_advanced_bcul_sidebar(
                 app.adv_default_exists,
                 context.message(Message::DeleteDefaultBcul),
             ),
-        ]);
+        ));
 
-    // Section 1: Filter list (Lista del filtro)
-    let filter_list_toolbar = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(4.0)
-        .children(vec![
+    // Section 1: Filter list (Lista del filtro — full table-width toolbar)
+    let filter_list_toolbar = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .columns([GridLength::STAR, GridLength::STAR, GridLength::Star(1.55)])
+        .column_spacing(4.0)
+        .children((
             icon_action_btn(
+                0,
                 "\u{E710}",
                 Some(tr_key(lang, "bcul.add_filter")),
                 tr_key(lang, "bcul.add_filter"),
@@ -395,6 +419,7 @@ fn build_advanced_bcul_sidebar(
                 context.message(Message::AddEmptyBculFilter),
             ),
             icon_action_btn(
+                1,
                 "\u{E74D}",
                 Some(tr_key(lang, "bcul.remove_filter")),
                 tr_key(lang, "bcul.remove_filter"),
@@ -403,6 +428,7 @@ fn build_advanced_bcul_sidebar(
                 context.callback(move |_: ()| Message::RemoveBculFilter(sel_f.unwrap_or(0))),
             ),
             icon_action_btn(
+                2,
                 "\u{E838}",
                 Some(tr_key(lang, "bcul.add_from_list")),
                 tr_key(lang, "bcul.add_from_list"),
@@ -410,7 +436,7 @@ fn build_advanced_bcul_sidebar(
                 true,
                 context.message(Message::AddFromBculFile),
             ),
-        ]);
+        ));
 
     let col_hdrs = Border::new()
         .padding(Thickness::xy(6.0, 4.0))
@@ -590,12 +616,14 @@ fn build_advanced_bcul_sidebar(
         ],
     );
 
-    // Section 3 Left: Filter conditions (Condiciones del filtro)
-    let cond_toolbar = StackPanel::new()
-        .orientation(Orientation::Horizontal)
-        .spacing(4.0)
-        .children(vec![
+    // Section 3 Left: Filter conditions (Condiciones del filtro — full table-width toolbar)
+    let cond_toolbar = Grid::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .columns([GridLength::STAR, GridLength::STAR])
+        .column_spacing(4.0)
+        .children((
             icon_action_btn(
+                0,
                 "\u{E710}",
                 Some(tr_key(lang, "bcul.add_cond")),
                 tr_key(lang, "bcul.add_cond"),
@@ -604,6 +632,7 @@ fn build_advanced_bcul_sidebar(
                 context.message(Message::AddBculCondition(f_idx_safe)),
             ),
             icon_action_btn(
+                1,
                 "\u{E74D}",
                 Some(tr_key(lang, "bcul.remove_cond")),
                 tr_key(lang, "bcul.remove_cond"),
@@ -613,7 +642,7 @@ fn build_advanced_bcul_sidebar(
                     Message::RemoveBculCondition(f_idx_safe, sel_c.unwrap_or(0))
                 }),
             ),
-        ]);
+        ));
 
     let cond_rows: Vec<View> = if let Some(fi) = sel_f {
         app.advanced_list.filters[fi]
@@ -802,6 +831,7 @@ fn build_advanced_bcul_sidebar(
         ));
 
     StackPanel::new()
+        .horizontal_alignment(HorizontalAlignment::Stretch)
         .spacing(8.0)
         .children((
             top_row1,

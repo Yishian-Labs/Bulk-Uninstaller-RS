@@ -143,7 +143,7 @@ pub fn attach_active_dialog(
                         (k_str("props.uninst_loc"), opt_path(entry.uninstaller_location.as_ref())),
                         (k_str("col.install_loc"), opt_path(entry.install_location.as_ref())),
                         (k_str("col.install_src"), opt_path(entry.install_source.as_ref())),
-                        ("Display Icon".to_string(), opt_str(entry.display_icon.as_deref())),
+                        (k_str("props.display_icon"), opt_str(entry.display_icon.as_deref())),
                     ];
                     if !entry.sorted_executables.is_empty() {
                         let list = entry
@@ -1426,6 +1426,103 @@ pub fn attach_active_dialog(
                     ContentDialogResult::Primary => next_msg.clone(),
                     ContentDialogResult::Secondary => prev_msg.clone(),
                     _ => Message::FinishFirstStart,
+                }));
+
+            root.content_dialog(dialog)
+        }
+        ActiveDialog::RateApps { ids, score } => {
+            let names: Vec<String> = ids
+                .iter()
+                .filter_map(|id| app.apps.iter().find(|a| &a.id == id))
+                .map(|a| a.display_name.clone())
+                .collect();
+            let target_lbl = if names.len() == 1 {
+                names[0].clone()
+            } else {
+                tr_fmt(lang, "wiz.queued", &[&names.len().to_string(), ""])
+                    .trim()
+                    .trim_end_matches(':')
+                    .to_string()
+            };
+            let current = *score;
+            let star_buttons: Vec<KeyedView> = (1u8..=5)
+                .map(|s| {
+                    let selected = s <= current;
+                    let btn = Button::new()
+                        .style(if selected {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Default
+                        })
+                        .content(if selected { format!("★ {s}") } else { format!("☆ {s}") })
+                        .on_click(context.message(Message::RateScoreChanged(s)));
+                    keyed(format!("rate_star_{s}_{selected}"), btn)
+                })
+                .collect();
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(tr_key(lang, "dlg.rate.title"))
+                .primary_button_text(tr_key(lang, "common.save"))
+                .close_button_text(tr_key(lang, "common.cancel"))
+                .default_button(ContentDialogButton::Primary)
+                .content(
+                    StackPanel::new().min_width(360.0).spacing(10.0).children((
+                        TextBlock::new()
+                            .text(tr_fmt(lang, "dlg.rate.desc", &[&target_lbl]))
+                            .text_wrapping(TextWrapping::Wrap),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(6.0)
+                            .keyed_children(star_buttons),
+                    )),
+                )
+                .on_closed(context.callback(|res: ContentDialogResult| {
+                    if res == ContentDialogResult::Primary {
+                        Message::ConfirmRateApps
+                    } else {
+                        Message::CloseDialog
+                    }
+                }));
+
+            root.content_dialog(dialog)
+        }
+        ActiveDialog::ConfirmDeleteReg { ids } => {
+            let preview_names: String = ids
+                .iter()
+                .filter_map(|id| app.apps.iter().find(|a| &a.id == id))
+                .map(|a| {
+                    format!(
+                        "• {} ({})",
+                        a.display_name,
+                        a.registry_path.as_deref().unwrap_or("—")
+                    )
+                })
+                .take(8)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(tr_key(lang, "dlg.delreg.title"))
+                .primary_button_text(tr_key(lang, "dlg.delreg.confirm"))
+                .close_button_text(tr_key(lang, "common.cancel"))
+                .default_button(ContentDialogButton::Close)
+                .content(
+                    StackPanel::new().min_width(420.0).spacing(8.0).children((
+                        TextBlock::new()
+                            .text(tr_fmt(lang, "dlg.delreg.desc", &[&ids.len().to_string()]))
+                            .text_wrapping(TextWrapping::Wrap),
+                        TextBlock::new()
+                            .text(preview_names)
+                            .font_size(12.0)
+                            .text_wrapping(TextWrapping::Wrap),
+                    )),
+                )
+                .on_closed(context.callback(|res: ContentDialogResult| {
+                    if res == ContentDialogResult::Primary {
+                        Message::ConfirmDeleteRegistryEntries
+                    } else {
+                        Message::CloseDialog
+                    }
                 }));
 
             root.content_dialog(dialog)

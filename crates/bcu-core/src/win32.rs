@@ -1633,6 +1633,53 @@ pub fn rename_registry_key_full(full_reg_path: &str, new_key_name: &str) -> Resu
     Ok(dst)
 }
 
+/// Deletes an existing Windows registry key (`HKCU\...` or `HKLM\...`), optionally
+/// exporting a `.reg` backup into `backup_dir` first.
+pub fn delete_registry_key_full(
+    full_reg_path: &str,
+    backup_dir: Option<&Path>,
+) -> Result<(), String> {
+    let normalized = full_reg_path.trim().trim_end_matches('\\');
+    if normalized.is_empty() || parse_reg_path(normalized).is_none() {
+        return Err("Invalid registry key path.".to_string());
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    if let Some(dir) = backup_dir {
+        let _ = std::fs::create_dir_all(dir);
+        let leaf = normalized.rsplit('\\').next().unwrap_or("entry");
+        let safe_leaf: String = leaf
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let backup_file = dir.join(format!("reg_del_{safe_leaf}_{ts}.reg"));
+        let _ = std::process::Command::new("reg")
+            .args(["export", normalized, &backup_file.to_string_lossy(), "/y"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+
+    let del = std::process::Command::new("reg")
+        .args(["delete", normalized, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed launching reg.exe: {e}"))?;
+    if !del.status.success() {
+        let stderr = String::from_utf8_lossy(&del.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("reg delete exited with status {}", del.status)
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
 /// Takes NTFS ownership of a file or directory and grants Administrators full control.
 pub fn take_ownership(path: &Path) -> Result<String, String> {
     if !path.exists() {
