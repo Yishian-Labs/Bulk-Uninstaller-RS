@@ -10,6 +10,7 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -61,7 +62,7 @@ pub fn discover_winget_apps() -> Vec<AppEntry> {
             "--accept-source-agreements",
             "--disable-interactivity",
         ])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .output();
 
     let Ok(output) = status else {

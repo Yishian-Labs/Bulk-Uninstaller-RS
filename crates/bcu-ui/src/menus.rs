@@ -74,6 +74,10 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
             "toggle_colorblind",
             if app.colorblind { "✓ Colorblind palette" } else { "Colorblind palette" },
         ),
+        MenuItem::item(
+            "toggle_mica",
+            if app.use_mica { "✓ Translucent Mica backdrop" } else { "Translucent Mica backdrop" },
+        ),
     ]);
 
     let filters_menu = make_menu(vec![

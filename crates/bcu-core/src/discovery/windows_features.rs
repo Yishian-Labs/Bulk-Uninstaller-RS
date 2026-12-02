@@ -8,12 +8,13 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 
 fn query_wmi_features() -> Vec<(String, String, Option<String>)> {
     let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_OptionalFeature -Filter 'InstallState=1' | ForEach-Object { $c=if($_.Caption){$_.Caption}else{$_.Name}; $d=($_.Description -replace '[\\r\\n]+',' '); Write-Output \"$($_.Name)|$c|$d\" }";
     let Ok(output) = Command::new("powershell.exe")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .output()
     else {
         return Vec::new();
@@ -46,7 +47,7 @@ fn query_wmi_features() -> Vec<(String, String, Option<String>)> {
 fn query_dism_fallback() -> Vec<(String, String, Option<String>)> {
     let Ok(output) = Command::new("Dism.exe")
         .args(["/online", "/get-features", "/format:table"])
-        .creation_flags(CREATE_NO_WINDOW)
+        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
         .output()
     else {
         return Vec::new();

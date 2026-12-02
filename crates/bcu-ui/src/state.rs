@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_reactor::{
     Color, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
-    ScrollViewMetrics, WindowSize,
+    ScrollViewMetrics, View, WindowSize,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -307,6 +307,7 @@ pub struct BulkUninstallerApp {
     pub treemap_log_scale: bool,
     pub use_checkboxes: bool,
     pub colorblind: bool,
+    pub use_mica: bool,
     pub highlight_special: bool,
     pub test_certificates: bool,
     pub test_invalid: bool,
@@ -362,6 +363,11 @@ pub struct BulkUninstallerApp {
     pub pending_h_scroll_x: Option<f64>,
     pub last_h_wheel_at: Option<Instant>,
     pub treemap_cache: RefCell<Option<TreemapCache>>,
+    pub cached_page_apps: RefCell<Option<View>>,
+    pub cached_page_startup: RefCell<Option<View>>,
+    pub cached_page_services: RefCell<Option<View>>,
+    pub cached_page_leftovers: RefCell<Option<View>>,
+    pub cached_page_settings: RefCell<Option<View>>,
 }
 
 impl BulkUninstallerApp {
@@ -404,6 +410,7 @@ impl BulkUninstallerApp {
             treemap_log_scale: true,
             use_checkboxes: false,
             colorblind: false,
+            use_mica: false,
             highlight_special: true,
             test_certificates: true,
             test_invalid: true,
@@ -455,6 +462,11 @@ impl BulkUninstallerApp {
             pending_h_scroll_x: None,
             last_h_wheel_at: None,
             treemap_cache: RefCell::new(None),
+            cached_page_apps: RefCell::new(None),
+            cached_page_startup: RefCell::new(None),
+            cached_page_services: RefCell::new(None),
+            cached_page_leftovers: RefCell::new(None),
+            cached_page_settings: RefCell::new(None),
         }
     }
 
@@ -656,9 +668,9 @@ impl BulkUninstallerApp {
             self.test_invalid,
             self.test_certificates,
         );
-        match cat.argb(self.colorblind, 240) {
+        match cat.argb(self.colorblind, 255) {
             Some((a, r, g, b)) => Color::argb(a, r, g, b),
-            None => Color::argb(240, 118, 152, 198),
+            None => Color::argb(255, 118, 152, 198),
         }
     }
 
@@ -1823,6 +1835,9 @@ impl BulkUninstallerApp {
             "toggle_colorblind" => {
                 self.colorblind = !self.colorblind;
                 self.list_revision = self.list_revision.wrapping_add(1);
+            }
+            "toggle_mica" => {
+                self.use_mica = !self.use_mica;
             }
             "preset_default" => self.handle_message(Message::ApplyPreset(FilterPreset::Default), context),
             "preset_basic" => self.handle_message(Message::ApplyPreset(FilterPreset::OnlyBasic), context),

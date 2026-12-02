@@ -13,6 +13,15 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use windows_reactor::*;
 
+fn blend_over_surface(alpha: u8, r: u8, g: u8, b: u8) -> Color {
+    let a = alpha as u16;
+    let inv = 255 - a;
+    let br = ((r as u16 * a + 32 * inv) / 255) as u8;
+    let bg = ((g as u16 * a + 32 * inv) / 255) as u8;
+    let bb = ((b as u16 * a + 36 * inv) / 255) as u8;
+    Color::argb(255, br, bg, bb)
+}
+
 pub fn build_table_and_treemap(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
@@ -111,7 +120,7 @@ pub fn build_table_and_treemap(
                 let item = &snap[idx];
                 let is_selected = selected_ids.contains(&item.id);
                 let bg: Brush = if is_selected {
-                    Color::argb(92, 30, 144, 255).into()
+                    blend_over_surface(100, 30, 144, 255).into()
                 } else {
                     let cat = RowCategoryColor::classify(
                         item,
@@ -120,8 +129,8 @@ pub fn build_table_and_treemap(
                         test_certificates,
                     );
                     match cat.argb(colorblind, 72) {
-                        Some((a, r, g, b)) => Color::argb(a, r, g, b).into(),
-                        None => ThemeBrush::CardBackground.into(),
+                        Some((a, r, g, b)) => blend_over_surface(a, r, g, b).into(),
+                        None => Color::argb(255, 32, 32, 36).into(),
                     }
                 };
 
