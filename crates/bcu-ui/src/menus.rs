@@ -1,7 +1,6 @@
 //! Native WinUI 3 MenuBar, CommandBar toolbar, and row/treemap context Menu builders.
 
 use crate::state::{BulkUninstallerApp, Message};
-use std::time::Duration;
 use windows_reactor::*;
 
 pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUninstallerApp>) -> View {
@@ -219,6 +218,38 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
         .into()
 }
 
+fn toolbar_btn(label: &str, glyph: &str, enabled: bool, on_click: Callback<()>) -> View {
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .is_enabled(enabled)
+        .padding(Thickness::xy(8.0, 5.0))
+        .content(
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(6.0)
+                .children((
+                    FontIcon::new().glyph(glyph).font_size(14.0),
+                    TextBlock::new()
+                        .text(label)
+                        .font_size(12.5)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )),
+        )
+        .on_click(on_click)
+        .tooltip(label)
+        .into()
+}
+
+fn toolbar_sep() -> View {
+    Border::new()
+        .width(1.0)
+        .height(20.0)
+        .margin(Thickness::xy(4.0, 0.0))
+        .background(ThemeBrush::CardStroke)
+        .vertical_alignment(VerticalAlignment::Center)
+        .into()
+}
+
 pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUninstallerApp>) -> View {
     let has_sel = !app.selected_ids.is_empty();
     let single_sel = app.selected_apps().len() == 1;
@@ -228,180 +259,93 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
             .first()
             .is_some_and(|a| a.modify_path.is_some());
 
-    let bar_btn = |glyph: &'static str, label: &'static str, enabled: bool, msg: Message, ctx: &mut ViewContext<BulkUninstallerApp>| -> View {
-        Button::new()
-            .style(ButtonStyle::Subtle)
-            .padding(Thickness::xy(9.0, 5.0))
-            .is_enabled(enabled)
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(6.0)
-                    .vertical_alignment(VerticalAlignment::Center)
-                    .children((
-                        FontIcon::new().glyph(glyph).font_size(13.0),
-                        TextBlock::new().text(label).font_size(12.5),
-                    )),
-            )
-            .on_click(ctx.message(msg))
-            .into()
-    };
-
-    let sep = || -> View {
-        Border::new()
-            .width(1.0)
-            .height(20.0)
-            .margin(Thickness::xy(4.0, 0.0))
-            .vertical_alignment(VerticalAlignment::Center)
-            .background(ThemeBrush::CardStroke)
-            .into()
-    };
-
-    let t = app.sidebar_anim_eased();
-    let info_label = if app.show_sidebar { "Show less" } else { "More info" };
-    let info_glyph = if app.show_sidebar { "\u{E76C}" } else { "\u{E76B}" };
-    let info_bg = Color::argb((t * 48.0).round() as u8, 31, 111, 235);
-    let info_scale = 1.0 + 0.03 * (t * std::f64::consts::PI).sin();
-    let info_toggle_btn: View = Border::new()
-        .background(info_bg)
-        .corner_radius(CornerRadius::uniform(5.0))
-        .scale(info_scale, info_scale)
-        .scale_transition(Duration::from_millis(180))
-        .translation(if app.show_sidebar { 2.0 } else { -2.0 }, 0.0)
-        .translation_transition(Duration::from_millis(200))
-        .content(
-            Button::new()
-                .style(ButtonStyle::Subtle)
-                .padding(Thickness::xy(9.0, 5.0))
-                .content(
-                    StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(6.0)
-                        .vertical_alignment(VerticalAlignment::Center)
-                        .children_transitions([ThemeTransition::Content, ThemeTransition::Reposition])
-                        .children((
-                            Border::new()
-                                .translation(if app.show_sidebar { 1.5 } else { -1.5 }, 0.0)
-                                .translation_transition(Duration::from_millis(200))
-                                .content(FontIcon::new().glyph(info_glyph).font_size(12.0)),
-                            TextBlock::new().text(info_label).font_size(12.5),
-                        )),
-                )
-                .on_click(context.message(Message::ToggleSidebarAnimated))
-                .tooltip(if app.show_sidebar {
-                    "Hide filter & properties panel"
-                } else {
-                    "Show filter & properties panel"
-                }),
-        )
-        .into();
-
     let left_buttons = StackPanel::new()
         .grid_column(0)
         .orientation(Orientation::Horizontal)
-        .spacing(2.0)
         .horizontal_alignment(HorizontalAlignment::Left)
         .vertical_alignment(VerticalAlignment::Center)
-        .children(vec![
-            bar_btn("\u{E72C}", "Reload", true, Message::StartScan, context),
-            sep(),
-            bar_btn("\u{E8B3}", "Select all", true, Message::SelectAll, context),
-            bar_btn("\u{E8E6}", "Deselect", has_sel, Message::DeselectAll, context),
-            bar_btn("\u{E8AB}", "Invert", true, Message::InvertSelection, context),
-            sep(),
-            bar_btn(
-                "\u{E74D}",
+        .spacing(2.0)
+        .children((
+            toolbar_btn("Reload", "\u{E72C}", true, context.message(Message::StartScan)),
+            toolbar_sep(),
+            toolbar_btn("Select all", "\u{E8B3}", true, context.message(Message::SelectAll)),
+            toolbar_btn("Deselect", "\u{E8E6}", has_sel, context.message(Message::DeselectAll)),
+            toolbar_btn("Invert", "\u{E8AB}", true, context.message(Message::InvertSelection)),
+            toolbar_sep(),
+            toolbar_btn(
                 "Uninstall",
+                "\u{E74D}",
                 has_sel,
-                Message::RunMenuAction("uninstall".to_string()),
-                context,
+                context.message(Message::RunMenuAction("uninstall".to_string())),
             ),
-            bar_btn(
-                "\u{E768}",
+            toolbar_btn(
                 "Quiet",
+                "\u{E768}",
                 has_sel,
-                Message::RunMenuAction("quiet".to_string()),
-                context,
+                context.message(Message::RunMenuAction("quiet".to_string())),
             ),
-            bar_btn(
-                "\u{EA99}",
-                "Manual",
-                has_sel,
-                Message::RunMenuAction("manual".to_string()),
-                context,
-            ),
-            bar_btn(
-                "\u{E70F}",
+            toolbar_btn(
                 "Modify",
+                "\u{E70F}",
                 has_modify,
-                Message::RunMenuAction("modify".to_string()),
-                context,
+                context.message(Message::RunMenuAction("modify".to_string())),
             ),
-            bar_btn("\u{E71E}", "Target window", true, Message::OpenTargetWindow, context),
-            sep(),
-            bar_btn("\u{E946}", "Properties", has_sel, Message::OpenProperties(None), context),
-            info_toggle_btn,
-        ]);
+            toolbar_btn(
+                "Target window",
+                "\u{E71E}",
+                true,
+                context.message(Message::OpenTargetWindow),
+            ),
+            toolbar_sep(),
+            toolbar_btn(
+                "Properties",
+                "\u{E946}",
+                has_sel,
+                context.message(Message::OpenProperties(None)),
+            ),
+            toolbar_btn(
+                "Settings",
+                "\u{E713}",
+                true,
+                context.message(Message::Navigate(crate::state::NavSection::Settings)),
+            ),
+        ));
 
-    let s_overflow = context.sender();
-    let overflow_menu = Menu::new(
-        vec![
-            if has_sel {
-                MenuItem::item("force_uninstall", "Force uninstall (Delete folder)")
-            } else {
-                MenuItem::disabled("force_uninstall", "Force uninstall (Delete folder)")
-            },
-            if single_sel {
-                MenuItem::item("open_regedit", "Open key in Regedit")
-            } else {
-                MenuItem::disabled("open_regedit", "Open key in Regedit")
-            },
-            MenuItem::separator("ov_sep1"),
-            MenuItem::item("tool_startup", "Open Startup Manager"),
-            MenuItem::item("tool_services", "Open Windows Services"),
-            MenuItem::item("tool_leftovers", "Clean up leftovers..."),
-            MenuItem::separator("ov_sep2"),
-            if has_sel {
-                MenuItem::item("export_json", "Export selected apps (JSON)...")
-            } else {
-                MenuItem::disabled("export_json", "Export selected apps (JSON)...")
-            },
-            if has_sel {
-                MenuItem::item("export_bat", "Export to batch script (.bat)...")
-            } else {
-                MenuItem::disabled("export_bat", "Export to batch script (.bat)...")
-            },
-            MenuItem::separator("ov_sep3"),
-            MenuItem::item("tool_settings", "Settings"),
-        ],
-        move |key: Key| {
-            if let Some(act) = key_to_str(&key) {
-                let _ = s_overflow.send(Message::RunMenuAction(act.to_string()));
-            }
-        },
-    );
-
-    let right_overflow: View = Button::new()
+    // Native CommandBar with only secondary_commands renders the `...` overflow button pinned right.
+    let right_overflow = CommandBar::new()
         .grid_column(1)
-        .style(ButtonStyle::Subtle)
-        .padding(Thickness::xy(10.0, 6.0))
         .horizontal_alignment(HorizontalAlignment::Right)
         .vertical_alignment(VerticalAlignment::Center)
-        .content(FontIcon::new().glyph("\u{E712}").font_size(14.0))
-        .tooltip("More commands")
-        .menu(overflow_menu);
+        .secondary_commands((
+            AppBarButton::new()
+                .label("Uninstall manually (Junk scan)")
+                .icon(Icon::font("\u{E74D}"))
+                .is_enabled(has_sel)
+                .on_click(context.message(Message::RunMenuAction("manual".to_string()))),
+            AppBarButton::new()
+                .label("Force uninstall (Delete folder)")
+                .icon(Icon::font("\u{E74D}"))
+                .is_enabled(has_sel)
+                .on_click(context.message(Message::RunMenuAction("force_uninstall".to_string()))),
+            AppBarSeparator::new(),
+            AppBarButton::new()
+                .label("Open Startup Manager")
+                .icon(Icon::font("\u{E7E8}"))
+                .on_click(context.message(Message::RunMenuAction("tool_startup".to_string()))),
+            AppBarButton::new()
+                .label("Open Windows Services")
+                .icon(Icon::font("\u{E90F}"))
+                .on_click(context.message(Message::RunMenuAction("tool_services".to_string()))),
+            AppBarButton::new()
+                .label("Leftover Cleaner")
+                .icon(Icon::font("\u{EA99}"))
+                .on_click(context.message(Message::RunMenuAction("tool_leftovers".to_string()))),
+        ));
 
-    Border::new()
-        .padding(Thickness::xy(6.0, 3.0))
-        .background(ThemeBrush::CardBackground)
-        .border_brush(ThemeBrush::CardStroke)
-        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-        .corner_radius(CornerRadius::uniform(6.0))
-        .content(
-            Grid::new()
-                .columns([GridLength::STAR, GridLength::Auto])
-                .children((left_buttons, right_overflow)),
-        )
+    Grid::new()
+        .columns([GridLength::STAR, GridLength::Auto])
+        .column_spacing(6.0)
+        .children((left_buttons, right_overflow))
         .into()
 }
 

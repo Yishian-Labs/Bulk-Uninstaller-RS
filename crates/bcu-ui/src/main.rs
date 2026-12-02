@@ -17,7 +17,6 @@ use sidebar::build_right_sidebar;
 use startup_page::{build_services_page, build_startup_page};
 use state::{BulkUninstallerApp, Message, NavSection};
 use std::rc::Rc;
-use std::time::Duration;
 use table_view::build_table_and_treemap;
 use windows_reactor::*;
 
@@ -80,7 +79,7 @@ impl Component for BulkUninstallerApp {
                 NavigationViewItem::new()
                     .tag(NavSection::Services.tag())
                     .content("Windows Services")
-                    .icon(Icon::font("\u{E9F5}"))
+                    .icon(Icon::font("\u{E90F}"))
                     .is_selected(self.section == NavSection::Services),
                 NavigationViewItem::new()
                     .tag(NavSection::Leftovers.tag())
@@ -152,23 +151,17 @@ impl BulkUninstallerApp {
             );
         }
 
-        // Center split: Left = 21-column Table + Legend + Treemap, Right = Animated Filter/Properties Sidebar
-        let t = self.sidebar_anim_eased();
-        let center_view: View = if t > 0.005 {
+        // Center split: Left = 21-column Table + Legend + Treemap, Right = Filter/Properties Sidebar
+        let center_view: View = if self.show_sidebar {
             Grid::new()
                 .columns([GridLength::STAR, GridLength::Auto])
-                .column_spacing(10.0 * t)
+                .column_spacing(10.0)
                 .children((
                     Border::new()
                         .grid_column(0)
                         .content(build_table_and_treemap(self, context)),
                     Border::new()
                         .grid_column(1)
-                        .width(295.0 * t)
-                        .opacity(t)
-                        .opacity_transition(Duration::from_millis(160))
-                        .translation((1.0 - t) * 24.0, 0.0)
-                        .translation_transition(Duration::from_millis(180))
                         .content(build_right_sidebar(self, context)),
                 ))
                 .into()
