@@ -9,7 +9,7 @@ pub fn build_right_sidebar(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
-    let width = if app.advanced_mode { 410.0 } else { 295.0 };
+    let width = if app.advanced_mode { 450.0 } else { 326.0 };
     let body: View = if app.advanced_mode {
         build_advanced_bcul_sidebar(app, context)
     } else {
@@ -18,12 +18,22 @@ pub fn build_right_sidebar(
 
     Border::new()
         .width(width)
-        .padding(Thickness::new(12.0, 12.0, 12.0, 12.0))
+        .padding(Thickness::new(0.0, 2.0, 2.0, 2.0))
         .background(ThemeBrush::CardBackground)
         .border_brush(ThemeBrush::CardStroke)
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
         .corner_radius(CornerRadius::new(8.0, 8.0, 8.0, 8.0))
-        .content(ScrollViewer::new().content(body))
+        .content(
+            ScrollView::new()
+                .content_orientation(ScrollingContentOrientation::Vertical)
+                .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+                .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
+                .content(
+                    Border::new()
+                        .padding(Thickness::new(12.0, 10.0, 20.0, 12.0))
+                        .content(body),
+                ),
+        )
         .into()
 }
 
@@ -250,6 +260,52 @@ fn adv_card(is_dark: bool, title: &str, inner: Vec<View>) -> Border {
         .content(StackPanel::new().spacing(6.0).children(children))
 }
 
+fn icon_action_btn(
+    glyph: &str,
+    label: Option<&str>,
+    tooltip_txt: &str,
+    height: f64,
+    enabled: bool,
+    on_click: Callback<()>,
+) -> View {
+    let content: View = match label {
+        Some(lbl) => StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(6.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .children((
+                FontIcon::new()
+                    .glyph(glyph)
+                    .font_size(12.0)
+                    .vertical_alignment(VerticalAlignment::Center),
+                TextBlock::new()
+                    .text(lbl)
+                    .font_size(12.0)
+                    .vertical_alignment(VerticalAlignment::Center),
+            ))
+            .into(),
+        None => FontIcon::new()
+            .glyph(glyph)
+            .font_size(13.0)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into(),
+    };
+    let mut btn = Button::new()
+        .height(height)
+        .padding(if label.is_some() {
+            Thickness::xy(10.0, 0.0)
+        } else {
+            Thickness::xy(8.0, 0.0)
+        })
+        .is_enabled(enabled)
+        .content(content)
+        .on_click(on_click);
+    if label.is_none() {
+        btn = btn.min_width(height + 2.0);
+    }
+    btn.tooltip(tooltip_txt)
+}
+
 fn build_advanced_bcul_sidebar(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
@@ -264,66 +320,97 @@ fn build_advanced_bcul_sidebar(
             .filter(|&ci| ci < app.advanced_list.filters[fi].conditions.len())
     });
 
-    // Top command strip (matches BCU AdvancedFilters toolbar: Basic filtering, +, Open, Save, Save default, Delete default)
+    // Top command strip (uniform heights + Filter / Add / FolderOpen / Save / Delete Fluent icons)
     let top_row1 = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(4.0)
-        .children((
-            Button::new()
-                .padding(Thickness::xy(8.0, 5.0))
-                .content(tr_key(lang, "bcul.exit_adv"))
-                .on_click(context.message(Message::ExitAdvancedFiltering)),
-            Button::new()
-                .padding(Thickness::xy(8.0, 5.0))
-                .content(FontIcon::new().glyph("\u{E710}").font_size(12.0))
-                .on_click(context.message(Message::AddSelectedToBcul { exclude: false }))
-                .tooltip(tr_key(lang, "bcul.add_sel_filters")),
-            Button::new()
-                .padding(Thickness::xy(8.0, 5.0))
-                .content(tr_key(lang, "bcul.open"))
-                .on_click(context.message(Message::OpenBculFile)),
-            Button::new()
-                .padding(Thickness::xy(8.0, 5.0))
-                .content(tr_key(lang, "bcul.save"))
-                .on_click(context.message(Message::SaveBculFile)),
-        ));
+        .children(vec![
+            icon_action_btn(
+                "\u{E71C}",
+                Some(tr_key(lang, "bcul.exit_adv")),
+                tr_key(lang, "bcul.exit_adv"),
+                32.0,
+                true,
+                context.message(Message::ExitAdvancedFiltering),
+            ),
+            icon_action_btn(
+                "\u{E710}",
+                None,
+                tr_key(lang, "bcul.add_sel_filters"),
+                32.0,
+                true,
+                context.message(Message::AddSelectedToBcul { exclude: false }),
+            ),
+            icon_action_btn(
+                "\u{E838}",
+                Some(tr_key(lang, "bcul.open")),
+                tr_key(lang, "bcul.open"),
+                32.0,
+                true,
+                context.message(Message::OpenBculFile),
+            ),
+            icon_action_btn(
+                "\u{E74E}",
+                Some(tr_key(lang, "bcul.save")),
+                tr_key(lang, "bcul.save"),
+                32.0,
+                true,
+                context.message(Message::SaveBculFile),
+            ),
+        ]);
 
     let top_row2 = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(4.0)
-        .children((
-            Button::new()
-                .padding(Thickness::xy(8.0, 4.0))
-                .content(TextBlock::new().text(tr_key(lang, "bcul.save_default")).font_size(11.5))
-                .on_click(context.message(Message::SaveDefaultBcul)),
-            Button::new()
-                .padding(Thickness::xy(8.0, 4.0))
-                .is_enabled(app.adv_default_exists)
-                .content(TextBlock::new().text(tr_key(lang, "bcul.delete_default")).font_size(11.5))
-                .on_click(context.message(Message::DeleteDefaultBcul)),
-        ));
+        .children(vec![
+            icon_action_btn(
+                "\u{E74E}",
+                Some(tr_key(lang, "bcul.save_default")),
+                tr_key(lang, "bcul.save_default"),
+                30.0,
+                true,
+                context.message(Message::SaveDefaultBcul),
+            ),
+            icon_action_btn(
+                "\u{E74D}",
+                Some(tr_key(lang, "bcul.delete_default")),
+                tr_key(lang, "bcul.delete_default"),
+                30.0,
+                app.adv_default_exists,
+                context.message(Message::DeleteDefaultBcul),
+            ),
+        ]);
 
     // Section 1: Filter list (Lista del filtro)
     let filter_list_toolbar = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(4.0)
-        .children((
-            Button::new()
-                .padding(Thickness::xy(8.0, 4.0))
-                .content(format!("+ {}", tr_key(lang, "bcul.add_filter")))
-                .on_click(context.message(Message::AddEmptyBculFilter)),
-            Button::new()
-                .padding(Thickness::xy(8.0, 4.0))
-                .is_enabled(sel_f.is_some())
-                .content(format!("- {}", tr_key(lang, "bcul.remove_filter")))
-                .on_click(context.callback(move |_: ()| {
-                    Message::RemoveBculFilter(sel_f.unwrap_or(0))
-                })),
-            Button::new()
-                .padding(Thickness::xy(8.0, 4.0))
-                .content(tr_key(lang, "bcul.add_from_list"))
-                .on_click(context.message(Message::AddFromBculFile)),
-        ));
+        .children(vec![
+            icon_action_btn(
+                "\u{E710}",
+                Some(tr_key(lang, "bcul.add_filter")),
+                tr_key(lang, "bcul.add_filter"),
+                28.0,
+                true,
+                context.message(Message::AddEmptyBculFilter),
+            ),
+            icon_action_btn(
+                "\u{E74D}",
+                Some(tr_key(lang, "bcul.remove_filter")),
+                tr_key(lang, "bcul.remove_filter"),
+                28.0,
+                sel_f.is_some(),
+                context.callback(move |_: ()| Message::RemoveBculFilter(sel_f.unwrap_or(0))),
+            ),
+            icon_action_btn(
+                "\u{E838}",
+                Some(tr_key(lang, "bcul.add_from_list")),
+                tr_key(lang, "bcul.add_from_list"),
+                28.0,
+                true,
+                context.message(Message::AddFromBculFile),
+            ),
+        ]);
 
     let col_hdrs = Border::new()
         .padding(Thickness::xy(6.0, 4.0))
@@ -507,20 +594,26 @@ fn build_advanced_bcul_sidebar(
     let cond_toolbar = StackPanel::new()
         .orientation(Orientation::Horizontal)
         .spacing(4.0)
-        .children((
-            Button::new()
-                .padding(Thickness::xy(6.0, 3.0))
-                .is_enabled(f_enabled_edit)
-                .content(format!("+ {}", tr_key(lang, "bcul.add_cond")))
-                .on_click(context.message(Message::AddBculCondition(f_idx_safe))),
-            Button::new()
-                .padding(Thickness::xy(6.0, 3.0))
-                .is_enabled(f_enabled_edit && sel_c.is_some())
-                .content(format!("- {}", tr_key(lang, "bcul.remove_cond")))
-                .on_click(context.callback(move |_: ()| {
+        .children(vec![
+            icon_action_btn(
+                "\u{E710}",
+                Some(tr_key(lang, "bcul.add_cond")),
+                tr_key(lang, "bcul.add_cond"),
+                28.0,
+                f_enabled_edit,
+                context.message(Message::AddBculCondition(f_idx_safe)),
+            ),
+            icon_action_btn(
+                "\u{E74D}",
+                Some(tr_key(lang, "bcul.remove_cond")),
+                tr_key(lang, "bcul.remove_cond"),
+                28.0,
+                f_enabled_edit && sel_c.is_some(),
+                context.callback(move |_: ()| {
                     Message::RemoveBculCondition(f_idx_safe, sel_c.unwrap_or(0))
-                })),
-        ));
+                }),
+            ),
+        ]);
 
     let cond_rows: Vec<View> = if let Some(fi) = sel_f {
         app.advanced_list.filters[fi]

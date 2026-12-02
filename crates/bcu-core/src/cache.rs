@@ -34,7 +34,7 @@ pub struct CertificateCache {
 
 impl CertificateCache {
     pub fn default_path() -> PathBuf {
-        cache_dir().join("cert_cache.json")
+        cache_dir().join("cert_cache_v2.json")
     }
 
     pub fn load(path: &Path) -> Self {
@@ -109,7 +109,7 @@ pub struct AppInfoCache {
 
 impl AppInfoCache {
     pub fn default_path() -> PathBuf {
-        cache_dir().join("app_cache.json")
+        cache_dir().join("app_cache_v2.json")
     }
 
     pub fn load(path: &Path) -> Self {

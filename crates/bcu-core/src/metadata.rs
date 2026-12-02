@@ -533,14 +533,15 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
             }
         }
 
-        // 2. Clean display_version commas/spaces
-        if entry.display_version.contains(',') {
+        // 2. Clean display_version commas/spaces (BCU VersionCleaner / CleanupDisplayVersion)
+        if !entry.display_version.is_empty() {
             entry.display_version = entry
                 .display_version
-                .split(',')
-                .map(str::trim)
-                .collect::<Vec<_>>()
-                .join(".");
+                .replace(", ", ".")
+                .replace(". ", ".")
+                .replace(',', ".")
+                .trim()
+                .to_string();
         }
 
         // 3. MachineType (PE header e_lfanew)
@@ -694,15 +695,26 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
         }
 
         // 10. Authenticode verification (WinVerifyTrust + persistent cert cache)
+        // Skip inheriting steam.exe's Valve signature onto individual Steam games (matches BCU SteamFactory/CertificateGetter).
+        let is_steam_launcher = entry.uninstaller_kind == UninstallerType::Steam
+            && entry
+                .uninstaller_full_filename
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("steam.exe"));
         if cfg.test_certificates && entry.is_valid && entry.certificate == CertificateStatus::Unknown
         {
             let mut found: Option<CertificateInfo> = None;
             let mut batch_updates: Vec<(PathBuf, Option<CertificateInfo>)> = Vec::new();
+            let fallback_uninst = (!is_steam_launcher)
+                .then_some(entry.uninstaller_full_filename.as_ref())
+                .flatten();
             for cand in entry
                 .sorted_executables
                 .iter()
                 .take(2)
-                .chain(entry.uninstaller_full_filename.iter())
+                .chain(fallback_uninst.into_iter())
             {
                 if !cand.is_file() {
                     continue;

@@ -18,10 +18,12 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, DIB_RGB_COLORS,
 };
 use windows_sys::Win32::Security::Cryptography::{
-    CertCloseStore, CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose,
-    CryptQueryObject, CERT_CONTEXT, CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE,
-    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_BINARY,
-    CERT_QUERY_OBJECT_FILE, HCERTSTORE,
+    CertCloseStore, CertEnumCertificatesInStore, CertFindCertificateInStore,
+    CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose, CryptMsgGetParam,
+    CryptQueryObject, CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_ISSUER_FLAG,
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
+    CMSG_SIGNER_INFO_PARAM, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WinVerifyTrust, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
@@ -744,13 +746,55 @@ pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
     let mut subject = String::new();
     let mut issuer = String::new();
     if !store.is_null() {
-        use windows_sys::Win32::Security::Cryptography::CertEnumCertificatesInStore;
-        let cert_ptr = unsafe { CertEnumCertificatesInStore(store, std::ptr::null()) };
-        if !cert_ptr.is_null() {
-            subject = read_cert_name(cert_ptr, 0);
-            issuer = read_cert_name(cert_ptr, CERT_NAME_ISSUER_FLAG);
+        let mut signer_ctx: *const CERT_CONTEXT = std::ptr::null();
+        if !msg.is_null() {
+            let mut signer_len = 0u32;
+            let got_len = unsafe {
+                CryptMsgGetParam(
+                    msg,
+                    CMSG_SIGNER_INFO_PARAM,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut signer_len,
+                )
+            };
+            if got_len != 0 && signer_len as usize >= size_of::<CMSG_SIGNER_INFO>() {
+                let mut signer_buf = vec![0u8; signer_len as usize];
+                let ok = unsafe {
+                    CryptMsgGetParam(
+                        msg,
+                        CMSG_SIGNER_INFO_PARAM,
+                        0,
+                        signer_buf.as_mut_ptr().cast(),
+                        &mut signer_len,
+                    )
+                };
+                if ok != 0 {
+                    let signer_info = unsafe { &*signer_buf.as_ptr().cast::<CMSG_SIGNER_INFO>() };
+                    let mut find_info: CERT_INFO = unsafe { std::mem::zeroed() };
+                    find_info.Issuer = signer_info.Issuer;
+                    find_info.SerialNumber = signer_info.SerialNumber;
+                    signer_ctx = unsafe {
+                        CertFindCertificateInStore(
+                            store,
+                            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                            0,
+                            CERT_FIND_SUBJECT_CERT,
+                            (&raw const find_info).cast(),
+                            std::ptr::null(),
+                        )
+                    };
+                }
+            }
+        }
+        if signer_ctx.is_null() {
+            signer_ctx = unsafe { CertEnumCertificatesInStore(store, std::ptr::null()) };
+        }
+        if !signer_ctx.is_null() {
+            subject = read_cert_name(signer_ctx, 0);
+            issuer = read_cert_name(signer_ctx, CERT_NAME_ISSUER_FLAG);
             unsafe {
-                CertFreeCertificateContext(cert_ptr);
+                CertFreeCertificateContext(signer_ctx);
             }
         }
         unsafe {

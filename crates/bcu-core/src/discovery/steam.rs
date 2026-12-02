@@ -34,10 +34,24 @@ fn locate_steam_root() -> Option<PathBuf> {
     None
 }
 
-/// Parses key-value pairs from a Valve VDF/ACF text file.
-fn parse_vdf_kv(text: &str) -> Vec<(String, String)> {
+/// Parses key-value pairs at section depth `1` (the direct children of `"AppState"` or top section)
+/// or all pairs when `only_top_level` is false.
+fn parse_vdf_kv_scoped(text: &str, max_depth: Option<usize>) -> Vec<(String, String)> {
     let mut pairs = Vec::new();
-    for line in text.lines() {
+    let mut depth = 0usize;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line == "{" {
+            depth += 1;
+            continue;
+        }
+        if line == "}" {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if max_depth.is_some_and(|md| depth > md) {
+            continue;
+        }
         let mut quotes = Vec::new();
         let mut in_q = false;
         let mut start = 0usize;
@@ -89,7 +103,7 @@ fn collect_library_folders(steam_root: &Path) -> Vec<PathBuf> {
     for rel in [r"config\libraryfolders.vdf", r"steamapps\libraryfolders.vdf"] {
         let vdf_path = steam_root.join(rel);
         if let Ok(content) = std::fs::read_to_string(&vdf_path) {
-            for (k, v) in parse_vdf_kv(&content) {
+            for (k, v) in parse_vdf_kv_scoped(&content, None) {
                 if k == "path" || k.chars().all(|c| c.is_ascii_digit()) {
                     let candidate = PathBuf::from(v.trim());
                     if candidate.is_dir() {
@@ -173,7 +187,8 @@ pub fn discover_steam_apps() -> Vec<AppEntry> {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            let kv: HashMap<String, String> = parse_vdf_kv(&text).into_iter().collect();
+            let kv: HashMap<String, String> =
+                parse_vdf_kv_scoped(&text, Some(1)).into_iter().collect();
             let Some(appid) = kv.get("appid").filter(|s| !s.is_empty()) else {
                 continue;
             };

@@ -145,11 +145,12 @@ pub fn enrich_msi_entries(entries: &mut [AppEntry], msi_products: &HashSet<Strin
     // Fast registry fallback for MSI entries still missing InstallLocation:
     // resolves shared directory from Installer\UserData\S-1-5-18\Components (prevents
     // DirectoryFactory from flagging C:\Program Files\dotnet as an unregistered portable app).
-    let need_loc: HashMap<String, usize> = entries
+    let need_info: HashMap<String, usize> = entries
         .iter()
         .enumerate()
         .filter(|(_, e)| {
-            e.uninstaller_kind == UninstallerType::Msiexec && e.install_location.is_none()
+            e.uninstaller_kind == UninstallerType::Msiexec
+                && (e.install_location.is_none() || e.sorted_executables.is_empty())
         })
         .filter_map(|(idx, e)| {
             e.bundle_provider_key
@@ -159,20 +160,26 @@ pub fn enrich_msi_entries(entries: &mut [AppEntry], msi_products: &HashSet<Strin
         })
         .collect();
 
-    if !need_loc.is_empty() {
-        let comp_root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData\S-1-5-18\Components";
-        let subkeys = enum_reg_subkeys(RegHive::LocalMachine, comp_root, RegView::Key64);
-        let hits: Vec<(usize, PathBuf)> = subkeys
+    if !need_info.is_empty() {
+        let userdata_root = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Installer\UserData";
+        let sids = enum_reg_subkeys(RegHive::LocalMachine, userdata_root, RegView::Key64);
+        let mut comp_paths: Vec<String> = Vec::new();
+        for sid in sids {
+            let comp_root = format!(r"{userdata_root}\{sid}\Components");
+            for sub in enum_reg_subkeys(RegHive::LocalMachine, &comp_root, RegView::Key64) {
+                comp_paths.push(format!(r"{comp_root}\{sub}"));
+            }
+        }
+        let hits: Vec<(usize, Option<PathBuf>, Option<PathBuf>)> = comp_paths
             .par_iter()
-            .flat_map_iter(|sub| {
-                let sub_path = format!(r"{comp_root}\{sub}");
+            .flat_map_iter(|sub_path| {
                 let mut local = Vec::new();
                 if let Some(vals) =
-                    read_reg_values_map(RegHive::LocalMachine, &sub_path, RegView::Key64)
+                    read_reg_values_map(RegHive::LocalMachine, sub_path, RegView::Key64)
                 {
                     for (_key_lc, (orig_name, val_data)) in vals {
                         let packed = orig_name.to_ascii_uppercase();
-                        let Some(&idx) = need_loc.get(&packed) else {
+                        let Some(&idx) = need_info.get(&packed) else {
                             continue;
                         };
                         if let RegValue::String(raw_p) = val_data {
@@ -180,8 +187,15 @@ pub fn enrich_msi_entries(entries: &mut [AppEntry], msi_products: &HashSet<Strin
                             if clean.len() >= 4
                                 && clean.as_bytes().get(1).is_some_and(|&b| b == b':')
                             {
-                                if let Some(root_dir) = extract_program_root_dir(Path::new(clean)) {
-                                    local.push((idx, root_dir));
+                                let path = PathBuf::from(clean);
+                                let exe_opt = (path
+                                    .extension()
+                                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                                    && path.is_file())
+                                .then(|| path.clone());
+                                let root_dir = extract_program_root_dir(&path);
+                                if root_dir.is_some() || exe_opt.is_some() {
+                                    local.push((idx, root_dir, exe_opt));
                                 }
                             }
                         }
@@ -192,19 +206,33 @@ pub fn enrich_msi_entries(entries: &mut [AppEntry], msi_products: &HashSet<Strin
             .collect();
 
         let mut dir_votes: HashMap<usize, HashMap<String, (PathBuf, usize)>> = HashMap::new();
-        for (idx, root_dir) in hits {
-            let key = root_dir.to_string_lossy().to_ascii_lowercase();
-            let votes = dir_votes.entry(idx).or_default();
-            votes
-                .entry(key)
-                .and_modify(|(_, c)| *c += 1)
-                .or_insert((root_dir, 1));
+        let mut exe_map: HashMap<usize, Vec<PathBuf>> = HashMap::new();
+        for (idx, root_opt, exe_opt) in hits {
+            if let Some(root_dir) = root_opt {
+                let key = root_dir.to_string_lossy().to_ascii_lowercase();
+                let votes = dir_votes.entry(idx).or_default();
+                let weight = if exe_opt.is_some() { 5 } else { 1 };
+                votes
+                    .entry(key)
+                    .and_modify(|(_, c)| *c += weight)
+                    .or_insert((root_dir, weight));
+            }
+            if let Some(exe) = exe_opt {
+                exe_map.entry(idx).or_default().push(exe);
+            }
         }
         for (idx, votes) in dir_votes {
-            if let Some((best_dir, _)) = votes.into_values().max_by_key(|(_, c)| *c) {
-                if best_dir.is_dir() {
-                    entries[idx].install_location = Some(best_dir);
+            if entries[idx].install_location.is_none() {
+                if let Some((best_dir, _)) = votes.into_values().max_by_key(|(_, c)| *c) {
+                    if best_dir.is_dir() {
+                        entries[idx].install_location = Some(best_dir);
+                    }
                 }
+            }
+        }
+        for (idx, exes) in exe_map {
+            if entries[idx].sorted_executables.is_empty() && !exes.is_empty() {
+                entries[idx].sorted_executables = exes;
             }
         }
     }
@@ -236,7 +264,13 @@ fn extract_program_root_dir(p: &Path) -> Option<PathBuf> {
         return p.parent().map(Path::to_path_buf);
     }
     let s = p.to_string_lossy().to_ascii_lowercase();
-    let base_depth = if s.contains(r"\program files (x86)\") || s.contains(r"\program files\") {
+    let base_depth = if s.contains(r"\program files (x86)\")
+        || s.contains(r"\program files\")
+        || s.contains(r"\application files\")
+        || s.contains(r"\applications\")
+        || s.contains(r"\games\")
+        || s.contains(r"\apps\")
+    {
         3
     } else {
         return p.parent().map(Path::to_path_buf);
