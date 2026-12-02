@@ -340,65 +340,94 @@ impl Component for SmallProgressWindow {
 
     fn view(&self, _input: &SmallProgressInput, context: &mut ViewContext<Self>) -> View {
         let lang = self.lang;
+        let client_h = match &self.phase {
+            SmallPhase::CreatingRestorePoint
+            | SmallPhase::RunningPreCommands
+            | SmallPhase::RunningPostCommands => 116.0,
+            SmallPhase::ScanningJunk { .. } | SmallPhase::DeletingJunk { .. } => 144.0,
+            SmallPhase::AskRestorePoint
+            | SmallPhase::RestorePointError(_)
+            | SmallPhase::AskLookForJunk
+            | SmallPhase::NoJunkFound => 160.0,
+        };
         context.window_visuals(
             WindowVisuals::new()
                 .backdrop(SystemBackdrop::Mica)
                 .theme(self.win_theme)
-                .client_size(520.0, 225.0)
+                .client_size(500.0, client_h)
                 .minimizable(false)
                 .maximizable(false)
                 .always_on_top(true),
         );
+
+        let prompt_layout = |heading: &str, desc: String, buttons: Vec<View>| -> View {
+            Grid::new()
+                .rows([GridLength::STAR, GridLength::Auto])
+                .row_spacing(10.0)
+                .children((
+                    StackPanel::new()
+                        .grid_row(0)
+                        .spacing(6.0)
+                        .vertical_alignment(VerticalAlignment::Top)
+                        .children((
+                            TextBlock::new()
+                                .text(heading)
+                                .font_size(14.5)
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .text_wrapping(TextWrapping::Wrap),
+                            TextBlock::new()
+                                .text(desc)
+                                .font_size(12.5)
+                                .foreground(Color::argb(200, 210, 210, 210))
+                                .text_wrapping(TextWrapping::Wrap),
+                        )),
+                    StackPanel::new()
+                        .grid_row(1)
+                        .orientation(Orientation::Horizontal)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Bottom)
+                        .spacing(8.0)
+                        .children(buttons),
+                ))
+                .into()
+        };
+
         let (title, body): (&str, View) = match &self.phase {
             SmallPhase::AskRestorePoint => (
                 tr_key(lang, "small.creating_rp"),
-                StackPanel::new()
-                    .spacing(12.0)
-                    .children((
-                        TextBlock::new()
-                            .text(tr_key(lang, "small.restore_ask"))
-                            .font_size(15.0)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .text_wrapping(TextWrapping::Wrap),
-                        TextBlock::new()
-                            .text(tr_key(lang, "small.restore_ask_desc"))
-                            .font_size(12.5)
-                            .foreground(Color::argb(200, 210, 210, 210))
-                            .text_wrapping(TextWrapping::Wrap),
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .spacing(8.0)
-                            .children((
-                                Button::new()
-                                    .style(ButtonStyle::Accent)
-                                    .content(tr_key(lang, "common.yes"))
-                                    .on_click(
-                                        context.message(SmallProgressMsg::RestorePointChoice(Some(true))),
-                                    ),
-                                Button::new()
-                                    .content(tr_key(lang, "common.no"))
-                                    .on_click(context.message(
-                                        SmallProgressMsg::RestorePointChoice(Some(false)),
-                                    )),
-                                Button::new()
-                                    .content(tr_key(lang, "common.cancel"))
-                                    .on_click(
-                                        context.message(SmallProgressMsg::RestorePointChoice(None)),
-                                    ),
-                            )),
-                    ))
-                    .into(),
+                prompt_layout(
+                    tr_key(lang, "small.restore_ask"),
+                    tr_key(lang, "small.restore_ask_desc").to_string(),
+                    vec![
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content(tr_key(lang, "common.yes"))
+                            .on_click(
+                                context.message(SmallProgressMsg::RestorePointChoice(Some(true))),
+                            )
+                            .into(),
+                        Button::new()
+                            .content(tr_key(lang, "common.no"))
+                            .on_click(
+                                context.message(SmallProgressMsg::RestorePointChoice(Some(false))),
+                            )
+                            .into(),
+                        Button::new()
+                            .content(tr_key(lang, "common.cancel"))
+                            .on_click(context.message(SmallProgressMsg::RestorePointChoice(None)))
+                            .into(),
+                    ],
+                ),
             ),
             SmallPhase::CreatingRestorePoint => (
                 tr_key(lang, "small.creating_rp"),
                 StackPanel::new()
-                    .spacing(14.0)
+                    .spacing(12.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text(tr_key(lang, "small.creating_rp"))
-                            .font_size(15.0)
+                            .font_size(14.5)
                             .font_weight(FontWeight::SEMI_BOLD),
                         ProgressBar::new().is_indeterminate(true),
                     ))
@@ -406,49 +435,35 @@ impl Component for SmallProgressWindow {
             ),
             SmallPhase::RestorePointError(err) => (
                 tr_key(lang, "small.restore_err"),
-                StackPanel::new()
-                    .spacing(10.0)
-                    .children((
-                        TextBlock::new()
-                            .text(tr_key(lang, "small.restore_err"))
-                            .font_size(15.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .text(format!(
-                                "{}\n({err})",
-                                tr_key(lang, "small.restore_err_desc")
-                            ))
-                            .font_size(12.5)
-                            .text_wrapping(TextWrapping::Wrap),
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .spacing(8.0)
-                            .children((
-                                Button::new()
-                                    .style(ButtonStyle::Accent)
-                                    .content(tr_key(lang, "common.yes"))
-                                    .on_click(context.message(
-                                        SmallProgressMsg::RestorePointErrorChoice(true),
-                                    )),
-                                Button::new()
-                                    .content(tr_key(lang, "common.cancel"))
-                                    .on_click(context.message(
-                                        SmallProgressMsg::RestorePointErrorChoice(false),
-                                    )),
-                            )),
-                    ))
-                    .into(),
+                prompt_layout(
+                    tr_key(lang, "small.restore_err"),
+                    format!("{}\n({err})", tr_key(lang, "small.restore_err_desc")),
+                    vec![
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content(tr_key(lang, "common.yes"))
+                            .on_click(
+                                context.message(SmallProgressMsg::RestorePointErrorChoice(true)),
+                            )
+                            .into(),
+                        Button::new()
+                            .content(tr_key(lang, "common.cancel"))
+                            .on_click(
+                                context.message(SmallProgressMsg::RestorePointErrorChoice(false)),
+                            )
+                            .into(),
+                    ],
+                ),
             ),
             SmallPhase::RunningPreCommands => (
                 tr_key(lang, "small.pre_cmds"),
                 StackPanel::new()
-                    .spacing(14.0)
+                    .spacing(12.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text(tr_key(lang, "small.pre_cmds"))
-                            .font_size(15.0)
+                            .font_size(14.5)
                             .font_weight(FontWeight::SEMI_BOLD),
                         ProgressBar::new().is_indeterminate(true),
                     ))
@@ -456,38 +471,21 @@ impl Component for SmallProgressWindow {
             ),
             SmallPhase::AskLookForJunk => (
                 tr_key(lang, "small.ask_junk_title"),
-                StackPanel::new()
-                    .spacing(12.0)
-                    .children((
-                        TextBlock::new()
-                            .text(tr_key(lang, "small.ask_junk_msg"))
-                            .font_size(15.0)
-                            .font_weight(FontWeight::SEMI_BOLD)
-                            .text_wrapping(TextWrapping::Wrap),
-                        TextBlock::new()
-                            .text(tr_key(lang, "small.ask_junk_desc"))
-                            .font_size(12.5)
-                            .foreground(Color::argb(200, 210, 210, 210))
-                            .text_wrapping(TextWrapping::Wrap),
-                        StackPanel::new()
-                            .orientation(Orientation::Horizontal)
-                            .horizontal_alignment(HorizontalAlignment::Right)
-                            .spacing(8.0)
-                            .children((
-                                Button::new()
-                                    .style(ButtonStyle::Accent)
-                                    .content(tr_key(lang, "common.yes"))
-                                    .on_click(
-                                        context.message(SmallProgressMsg::LookForJunkChoice(true)),
-                                    ),
-                                Button::new()
-                                    .content(tr_key(lang, "common.no"))
-                                    .on_click(
-                                        context.message(SmallProgressMsg::LookForJunkChoice(false)),
-                                    ),
-                            )),
-                    ))
-                    .into(),
+                prompt_layout(
+                    tr_key(lang, "small.ask_junk_msg"),
+                    tr_key(lang, "small.ask_junk_desc").to_string(),
+                    vec![
+                        Button::new()
+                            .style(ButtonStyle::Accent)
+                            .content(tr_key(lang, "common.yes"))
+                            .on_click(context.message(SmallProgressMsg::LookForJunkChoice(true)))
+                            .into(),
+                        Button::new()
+                            .content(tr_key(lang, "common.no"))
+                            .on_click(context.message(SmallProgressMsg::LookForJunkChoice(false)))
+                            .into(),
+                    ],
+                ),
             ),
             SmallPhase::ScanningJunk {
                 completed,
@@ -497,12 +495,12 @@ impl Component for SmallProgressWindow {
             } => (
                 tr_key(lang, "small.looking_junk"),
                 StackPanel::new()
-                    .spacing(10.0)
+                    .spacing(8.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text(tr_key(lang, "small.looking_junk"))
-                            .font_size(15.0)
+                            .font_size(14.5)
                             .font_weight(FontWeight::SEMI_BOLD),
                         TextBlock::new()
                             .text(if current_item.is_empty() {
@@ -510,7 +508,7 @@ impl Component for SmallProgressWindow {
                             } else {
                                 format!("{completed} / {total} — {current_item}")
                             })
-                            .font_size(12.5),
+                            .font_size(12.0),
                         ProgressBar::new()
                             .minimum(0.0)
                             .maximum((*total).max(1) as f64)
@@ -524,25 +522,17 @@ impl Component for SmallProgressWindow {
             ),
             SmallPhase::NoJunkFound => (
                 tr_key(lang, "small.ask_junk_title"),
-                StackPanel::new()
-                    .spacing(12.0)
-                    .children((
-                        TextBlock::new()
-                            .text(tr_key(lang, "small.no_junk_msg"))
-                            .font_size(15.0)
-                            .font_weight(FontWeight::SEMI_BOLD),
-                        TextBlock::new()
-                            .text(tr_key(lang, "small.no_junk_desc"))
-                            .font_size(12.5)
-                            .foreground(Color::argb(200, 210, 210, 210))
-                            .text_wrapping(TextWrapping::Wrap),
+                prompt_layout(
+                    tr_key(lang, "small.no_junk_msg"),
+                    tr_key(lang, "small.no_junk_desc").to_string(),
+                    vec![
                         Button::new()
-                            .horizontal_alignment(HorizontalAlignment::Right)
                             .style(ButtonStyle::Accent)
                             .content(tr_key(lang, "common.close"))
-                            .on_click(context.message(SmallProgressMsg::NoJunkAck)),
-                    ))
-                    .into(),
+                            .on_click(context.message(SmallProgressMsg::NoJunkAck))
+                            .into(),
+                    ],
+                ),
             ),
             SmallPhase::DeletingJunk {
                 completed,
@@ -551,12 +541,12 @@ impl Component for SmallProgressWindow {
             } => (
                 tr_key(lang, "small.removing_junk"),
                 StackPanel::new()
-                    .spacing(10.0)
+                    .spacing(8.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text(tr_key(lang, "small.removing_junk"))
-                            .font_size(15.0)
+                            .font_size(14.5)
                             .font_weight(FontWeight::SEMI_BOLD),
                         TextBlock::new()
                             .text(format!("{completed} / {total} — {current_item}"))
@@ -572,12 +562,12 @@ impl Component for SmallProgressWindow {
             SmallPhase::RunningPostCommands => (
                 tr_key(lang, "small.post_cmds"),
                 StackPanel::new()
-                    .spacing(14.0)
+                    .spacing(12.0)
                     .vertical_alignment(VerticalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text(tr_key(lang, "small.post_cmds"))
-                            .font_size(15.0)
+                            .font_size(14.5)
                             .font_weight(FontWeight::SEMI_BOLD),
                         ProgressBar::new().is_indeterminate(true),
                     ))
@@ -585,7 +575,7 @@ impl Component for SmallProgressWindow {
             ),
         };
         context.window_title(title);
-        Border::new().padding(Thickness::uniform(18.0)).content(body).into()
+        Border::new().padding(Thickness::uniform(16.0)).content(body).into()
     }
 }
 

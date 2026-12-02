@@ -2,10 +2,14 @@
 
 use crate::win32::to_wide;
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, GetLastError, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Power::{
     SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE,
+    REG_DWORD,
 };
 use windows_sys::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 
@@ -40,8 +44,33 @@ pub struct RestorePointGuard {
 
 unsafe impl Send for RestorePointGuard {}
 
+/// Mirrors `SysRestore.StartRestore` frequency override so consecutive uninstall tasks
+/// can create restore points within 24 hours when running elevated.
+fn set_restore_point_creation_frequency(minutes: u32) {
+    let subkey = to_wide(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore");
+    let val_name = to_wide("SystemRestorePointCreationFrequency");
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_SET_VALUE, &raw mut hkey) };
+    if status == 0 && !hkey.is_null() {
+        let bytes = minutes.to_le_bytes();
+        unsafe {
+            RegSetValueExW(
+                hkey,
+                val_name.as_ptr(),
+                0,
+                REG_DWORD,
+                bytes.as_ptr(),
+                bytes.len() as u32,
+            );
+            RegCloseKey(hkey);
+        }
+    }
+}
+
 impl RestorePointGuard {
     pub fn begin(description: &str) -> Result<Self, String> {
+        set_restore_point_creation_frequency(3);
+
         let dll_w = to_wide("srclient.dll");
         let module = unsafe { LoadLibraryW(dll_w.as_ptr()) };
         if module.is_null() {
@@ -70,9 +99,18 @@ impl RestorePointGuard {
         };
         let ok = unsafe { func(&raw const info, &raw mut status) };
         let err = status.n_status;
+        let win32_err = unsafe { GetLastError() };
         if ok == 0 {
             unsafe { FreeLibrary(module) };
-            return Err(format!("SRSetRestorePointW begin failed (status={err})"));
+            let code = if err != 0 { err } else { win32_err };
+            let detail = match code {
+                5 => format!("Access denied (status={code}) — Administrator privileges required"),
+                1058 | 1062 | 1279 => format!(
+                    "System Protection / Volume Shadow Copy is disabled (status={code})"
+                ),
+                _ => format!("SRSetRestorePointW begin failed (status={err}, win32={win32_err})"),
+            };
+            return Err(detail);
         }
         Ok(Self {
             module,

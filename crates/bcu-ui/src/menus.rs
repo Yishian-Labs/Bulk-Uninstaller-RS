@@ -246,7 +246,7 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
     ]);
 
     let tools_menu = make_menu(vec![
-        MenuItem::item_with_icon("target_window", tr_key(lang, "menu.tools.target"), Icon::font("\u{E71E}")),
+        MenuItem::item_with_icon("target_window", tr_key(lang, "menu.tools.target"), Icon::font("\u{F272}")),
         MenuItem::separator("t_sep1"),
         MenuItem::item_with_icon("tool_startup", tr_key(lang, "menu.tools.startup_mgr"), Icon::font("\u{E7E8}")),
         MenuItem::item_with_icon("tool_services", tr_key(lang, "nav.services"), Icon::font("\u{E90F}")),
@@ -381,7 +381,7 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
             ),
             toolbar_btn(
                 tr_key(lang, "toolbar.target"),
-                "\u{E71E}",
+                "\u{F272}",
                 true,
                 context.message(Message::OpenTargetWindow),
             ),
