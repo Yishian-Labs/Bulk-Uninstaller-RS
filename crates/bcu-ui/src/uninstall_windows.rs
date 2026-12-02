@@ -115,6 +115,7 @@ enum SmallPhase {
 
 #[derive(Clone)]
 pub enum SmallProgressMsg {
+    BeginDeferredWork,
     RestorePointChoice(Option<bool>),
     RestorePointDone(Result<(), String>),
     RestorePointErrorChoice(bool),
@@ -138,6 +139,7 @@ pub struct SmallProgressWindow {
     scan_slot: Option<Arc<Mutex<JunkScanProgress>>>,
     delete_slot: Option<Arc<Mutex<(usize, usize, String)>>>,
     poll_timer: Option<ComponentTimer>,
+    deferred_timer: Option<ComponentTimer>,
     transitioned: bool,
 }
 
@@ -173,12 +175,19 @@ impl Component for SmallProgressWindow {
             },
             SmallProgressKind::PostUninstallJunkScan => match remove_junk_mode {
                 YesNoAsk::Ask => SmallPhase::AskLookForJunk,
-                _ => SmallPhase::ScanningJunk {
-                    completed: 0,
-                    total: 1,
-                    current_item: String::new(),
-                    sub_percent: 5,
-                },
+                _ => {
+                    let g = input.exec.borrow();
+                    SmallPhase::ScanningJunk {
+                        completed: 0,
+                        total: g.junk_targets.len().max(1),
+                        current_item: g
+                            .junk_targets
+                            .first()
+                            .map(|a| a.display_name.clone())
+                            .unwrap_or_default(),
+                        sub_percent: 5,
+                    }
+                }
             },
             SmallProgressKind::CleanupAndPostCommands { delete_junk } => {
                 if delete_junk {
@@ -204,27 +213,23 @@ impl Component for SmallProgressWindow {
             scan_slot: None,
             delete_slot: None,
             poll_timer: None,
+            deferred_timer: None,
             transitioned: false,
         };
 
+        let _ = has_pre;
+        let _ = has_post;
         match initial_phase {
-            SmallPhase::CreatingRestorePoint => win.spawn_create_restore_point(context),
-            SmallPhase::RunningPreCommands => {
-                if has_pre {
-                    win.spawn_pre_commands(context);
-                } else {
-                    win.transitioned = true;
-                    let _ = win.shell.send(ShellMsg::PreCommandsFinished);
-                }
-            }
-            SmallPhase::ScanningJunk { .. } => win.spawn_junk_scan(context),
-            SmallPhase::DeletingJunk { .. } => win.spawn_junk_delete(context),
-            SmallPhase::RunningPostCommands => {
-                if has_post {
-                    win.spawn_post_commands(context);
-                } else {
-                    win.finish_post_commands();
-                }
+            SmallPhase::CreatingRestorePoint
+            | SmallPhase::RunningPreCommands
+            | SmallPhase::ScanningJunk { .. }
+            | SmallPhase::DeletingJunk { .. }
+            | SmallPhase::RunningPostCommands => {
+                // Allow WinUI / Mica to complete its first layout & paint tick before heavy I/O starts.
+                win.deferred_timer = Some(context.set_timeout(
+                    Duration::from_millis(60),
+                    SmallProgressMsg::BeginDeferredWork,
+                ));
             }
             _ => {}
         }
@@ -234,6 +239,37 @@ impl Component for SmallProgressWindow {
 
     fn update(&mut self, message: SmallProgressMsg, context: &ComponentContext<Self>) {
         match message {
+            SmallProgressMsg::BeginDeferredWork => {
+                self.deferred_timer = None;
+                let (has_pre, has_post) = {
+                    let g = self.exec.borrow();
+                    (
+                        !g.plan.settings.pre_commands.is_empty() && !g.plan.settings.simulate,
+                        !g.plan.settings.post_commands.is_empty() && !g.plan.settings.simulate,
+                    )
+                };
+                match self.phase {
+                    SmallPhase::CreatingRestorePoint => self.spawn_create_restore_point(context),
+                    SmallPhase::RunningPreCommands => {
+                        if has_pre {
+                            self.spawn_pre_commands(context);
+                        } else {
+                            self.transitioned = true;
+                            let _ = self.shell.send(ShellMsg::PreCommandsFinished);
+                        }
+                    }
+                    SmallPhase::ScanningJunk { .. } => self.spawn_junk_scan(context),
+                    SmallPhase::DeletingJunk { .. } => self.spawn_junk_delete(context),
+                    SmallPhase::RunningPostCommands => {
+                        if has_post {
+                            self.spawn_post_commands(context);
+                        } else {
+                            self.finish_post_commands();
+                        }
+                    }
+                    _ => {}
+                }
+            }
             SmallProgressMsg::RestorePointChoice(choice) => match choice {
                 Some(true) => {
                     self.phase = SmallPhase::CreatingRestorePoint;
@@ -269,13 +305,23 @@ impl Component for SmallProgressWindow {
             }
             SmallProgressMsg::LookForJunkChoice(yes) => {
                 if yes {
+                    let first_name = self
+                        .exec
+                        .borrow()
+                        .junk_targets
+                        .first()
+                        .map(|a| a.display_name.clone())
+                        .unwrap_or_default();
                     self.phase = SmallPhase::ScanningJunk {
                         completed: 0,
                         total: self.exec.borrow().junk_targets.len().max(1),
-                        current_item: String::new(),
+                        current_item: first_name,
                         sub_percent: 5,
                     };
-                    self.spawn_junk_scan(context);
+                    self.deferred_timer = Some(context.set_timeout(
+                        Duration::from_millis(25),
+                        SmallProgressMsg::BeginDeferredWork,
+                    ));
                 } else {
                     self.start_post_commands_or_exit(context);
                 }
@@ -663,6 +709,13 @@ impl SmallProgressWindow {
             SmallProgressMsg::PollJunkProgress,
         ));
         context.spawn_background(move |_cancel| {
+            #[cfg(windows)]
+            unsafe {
+                windows_sys::Win32::System::Threading::SetThreadPriority(
+                    windows_sys::Win32::System::Threading::GetCurrentThread(),
+                    windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
+                );
+            }
             let refs: Vec<&AppEntry> = targets.iter().collect();
             let nodes = JunkManager::scan_for_apps_with_progress(&refs, &all_apps, &startups, |p| {
                 if let Ok(mut guard) = slot.lock() {
@@ -1182,12 +1235,21 @@ impl Component for UninstallProgressWindow {
             e.install_location.is_some() || e.uninstaller_location.is_some()
         });
 
+        let is_dark = match self.win_theme {
+            WindowTheme::Dark => true,
+            WindowTheme::Light => false,
+            WindowTheme::System => bcu_core::system_prefers_dark_mode(),
+        };
         let toolbar_sep = || -> View {
             Border::new()
                 .width(1.0)
                 .height(18.0)
                 .margin(Thickness::xy(4.0, 0.0))
-                .background(ThemeBrush::CardStroke)
+                .background(if is_dark {
+                    Color::argb(65, 255, 255, 255)
+                } else {
+                    Color::argb(55, 0, 0, 0)
+                })
                 .vertical_alignment(VerticalAlignment::Center)
                 .into()
         };

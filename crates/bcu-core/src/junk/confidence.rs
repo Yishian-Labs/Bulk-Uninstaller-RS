@@ -165,33 +165,43 @@ pub fn is_questionable_dir_name(name: &str) -> bool {
 }
 
 pub fn is_known_user_folder(path: &Path) -> bool {
+    static KNOWN_SHELL_LCS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let lc = path
         .to_string_lossy()
         .trim_end_matches(['\\', '/'])
         .to_ascii_lowercase();
-    for var in [
-        "APPDATA",
-        "LOCALAPPDATA",
-        "PROGRAMDATA",
-        "ProgramFiles",
-        "ProgramFiles(x86)",
-        "ProgramW6432",
-        "USERPROFILE",
-        "WINDIR",
-    ] {
-        if let Ok(val) = std::env::var(var) {
-            let v = val.trim_end_matches(['\\', '/']).to_ascii_lowercase();
-            if lc == v {
-                return true;
-            }
-            for sub in ["Programs", "Desktop", "Documents", "Downloads", "Start Menu"] {
-                if lc == format!("{v}\\{}", sub.to_ascii_lowercase()) {
-                    return true;
+    let shell_lcs = KNOWN_SHELL_LCS.get_or_init(|| {
+        let mut list: Vec<String> = crate::win32::known_user_shell_dirs()
+            .into_iter()
+            .map(|p| {
+                p.to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_ascii_lowercase()
+            })
+            .collect();
+        for var in [
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "USERPROFILE",
+            "WINDIR",
+        ] {
+            if let Ok(val) = std::env::var(var) {
+                let v = val.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+                list.push(v.clone());
+                for sub in ["Programs", "Desktop", "Documents", "Downloads", "Start Menu"] {
+                    list.push(format!("{v}\\{}", sub.to_ascii_lowercase()));
                 }
             }
         }
-    }
-    false
+        list.sort();
+        list.dedup();
+        list
+    });
+    shell_lcs.iter().any(|k| k == &lc)
 }
 
 /// Ports `ConfidenceGenerators.MatchStringToProductName`:

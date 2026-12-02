@@ -109,36 +109,72 @@ pub fn resolve_lnk_target(path: &Path) -> Option<PathBuf> {
         let header_size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
         let info_flags = u32::from_le_bytes(data[pos + 8..pos + 12].try_into().ok()?);
         if (info_flags & 0x01) != 0 {
+            let read_ansi_cstr = |off: usize| -> Option<String> {
+                let abs = pos + off;
+                if off == 0 || abs >= pos + link_info_size || abs >= data.len() {
+                    return None;
+                }
+                let end = data[abs..].iter().position(|&b| b == 0)?;
+                if end == 0 {
+                    None
+                } else {
+                    Some(String::from_utf8_lossy(&data[abs..abs + end]).to_string())
+                }
+            };
+            let read_uni_cstr = |off: usize| -> Option<String> {
+                let abs = pos + off;
+                if off == 0 || abs >= pos + link_info_size || abs >= data.len() {
+                    return None;
+                }
+                let mut u16s = Vec::new();
+                for chunk in data[abs..].chunks_exact(2) {
+                    let c = u16::from_le_bytes([chunk[0], chunk[1]]);
+                    if c == 0 {
+                        break;
+                    }
+                    u16s.push(c);
+                }
+                if u16s.is_empty() {
+                    None
+                } else {
+                    Some(String::from_utf16_lossy(&u16s))
+                }
+            };
+            let join_base_suffix = |base: String, suffix: Option<String>| -> PathBuf {
+                match suffix {
+                    Some(s) if !s.is_empty() => {
+                        let base_trim = base.trim_end_matches(['\\', '/']);
+                        let suf_trim = s.trim_start_matches(['\\', '/']);
+                        if suf_trim.is_empty() {
+                            PathBuf::from(base)
+                        } else {
+                            PathBuf::from(format!("{base_trim}\\{suf_trim}"))
+                        }
+                    }
+                    _ => PathBuf::from(base),
+                }
+            };
+
             if header_size >= 0x24 && pos + 36 <= data.len() {
                 let uni_off =
                     u32::from_le_bytes(data[pos + 28..pos + 32].try_into().ok()?) as usize;
-                let abs = pos + uni_off;
-                if uni_off > 0 && abs < pos + link_info_size && abs < data.len() {
-                    let slice = &data[abs..];
-                    let mut u16s = Vec::new();
-                    for chunk in slice.chunks_exact(2) {
-                        let c = u16::from_le_bytes([chunk[0], chunk[1]]);
-                        if c == 0 {
-                            break;
-                        }
-                        u16s.push(c);
-                    }
-                    let candidate = PathBuf::from(String::from_utf16_lossy(&u16s));
-                    if candidate.exists() {
+                let uni_suf_off =
+                    u32::from_le_bytes(data[pos + 32..pos + 36].try_into().ok()?) as usize;
+                if let Some(base) = read_uni_cstr(uni_off) {
+                    let suf = read_uni_cstr(uni_suf_off);
+                    let candidate = join_base_suffix(base, suf);
+                    if candidate.as_os_str().len() >= 3 {
                         return Some(candidate);
                     }
                 }
             }
             let local_off = u32::from_le_bytes(data[pos + 16..pos + 20].try_into().ok()?) as usize;
-            let abs = pos + local_off;
-            if local_off > 0 && abs < pos + link_info_size && abs < data.len() {
-                let end = data[abs..].iter().position(|&b| b == 0).unwrap_or(0);
-                if end > 0 {
-                    let s = String::from_utf8_lossy(&data[abs..abs + end]).to_string();
-                    let candidate = PathBuf::from(s);
-                    if candidate.exists() {
-                        return Some(candidate);
-                    }
+            let suf_off = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().ok()?) as usize;
+            if let Some(base) = read_ansi_cstr(local_off) {
+                let suf = read_ansi_cstr(suf_off);
+                let candidate = join_base_suffix(base, suf);
+                if candidate.as_os_str().len() >= 3 {
+                    return Some(candidate);
                 }
             }
         }

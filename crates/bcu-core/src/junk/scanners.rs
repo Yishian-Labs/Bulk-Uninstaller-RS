@@ -5,15 +5,17 @@ use crate::junk::confidence::{
     rec_company_match, rec_dir_still_used, rec_empty_folder, rec_executables_present,
     rec_explicit_connection, rec_files_present, rec_is_store_app, rec_many_files_present,
     rec_name_still_used, rec_no_subdirs, rec_product_perfect_match, rec_publisher_still_used,
-    rec_questionable_dir_name, rec_uninstaller_reg_key, ConfidenceScore,
+    rec_questionable_dir_name, rec_similar_named_app, rec_uninstaller_reg_key, ConfidenceScore,
 };
 use crate::junk::containers::{JunkKind, JunkNode};
+use crate::metadata::sift4_distance;
 use crate::model::{AppEntry, UninstallerType};
 use crate::startup::{find_startups_for_app, StartupEntryItem};
 use crate::uninstaller::resolve_lnk_target;
 use crate::win32::{
     enum_reg_subkeys, fast_dir_size_kb, is_system_directory, parse_reg_path, program_files_dirs,
-    read_reg_values_map, reg_key_exists, RegHive, RegView,
+    read_reg_matching_strings, read_reg_named_string, read_reg_values_map, reg_key_exists,
+    shortcut_shell_dirs, RegHive, RegView,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -93,35 +95,147 @@ fn is_generic_exe_name(exe_lc: &str) -> bool {
 
 fn collect_app_exe_names(app: &AppEntry) -> HashSet<String> {
     let mut out = HashSet::new();
-    for p in &app.sorted_executables {
+    let mut push_exe_path = |p: &Path| {
         if let Some(n) = p.file_name().and_then(|s| s.to_str()) {
             let nl = n.to_ascii_lowercase();
             if nl.len() > 4 && !is_generic_exe_name(&nl) {
                 out.insert(nl);
             }
         }
+    };
+    for p in &app.sorted_executables {
+        push_exe_path(p);
     }
     if let Some(u) = app.uninstaller_full_filename.as_ref() {
-        if let Some(n) = u.file_name().and_then(|s| s.to_str()) {
-            let nl = n.to_ascii_lowercase();
-            if nl.len() > 4 && !is_generic_exe_name(&nl) {
-                out.insert(nl);
+        push_exe_path(u);
+    }
+    // Cached entries trim `sorted_executables` to 4 items; recover sibling executables from install dir.
+    if let Some(loc) = app.install_location.as_ref() {
+        if !is_system_directory(loc) && !is_known_user_folder(loc) {
+            if let Ok(rd) = std::fs::read_dir(loc) {
+                for ent in rd.flatten().take(128) {
+                    if ent.file_type().is_ok_and(|t| t.is_file()) {
+                        let p = ent.path();
+                        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                            push_exe_path(&p);
+                        }
+                    }
+                }
             }
         }
     }
     out
 }
 
+fn contains_path_with_boundary(haystack_lc: &str, needle_lc: &str) -> bool {
+    if needle_lc.is_empty() {
+        return false;
+    }
+    let bytes = haystack_lc.as_bytes();
+    let starts_sep = needle_lc.starts_with(['\\', '/']);
+    let ends_sep = needle_lc.ends_with(['\\', '/']);
+    let mut start = 0usize;
+    while let Some(pos) = haystack_lc[start..].find(needle_lc) {
+        let abs = start + pos;
+        let end = abs + needle_lc.len();
+        let left_ok = abs == 0
+            || starts_sep
+            || matches!(
+                bytes[abs - 1],
+                b'\\' | b'/' | b'"' | b'\'' | b'|' | b',' | b' ' | b'\t' | b'=' | b':'
+            );
+        let right_ok = end == bytes.len()
+            || ends_sep
+            || matches!(
+                bytes[end],
+                b'\\' | b'/' | b'"' | b'\'' | b'|' | b',' | b' ' | b'\t' | b'\0'
+            );
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn expand_env_vars_simple(input: &str) -> String {
+    let mut s = input.to_string();
+    for var in [
+        "ProgramFiles",
+        "ProgramFiles(x86)",
+        "ProgramW6432",
+        "CommonProgramFiles",
+        "CommonProgramFiles(x86)",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "ProgramData",
+        "USERPROFILE",
+        "SystemRoot",
+        "WINDIR",
+    ] {
+        let pat = format!("%{var}%");
+        if s.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()) {
+            if let Ok(val) = std::env::var(var) {
+                let re_lc = pat.to_ascii_lowercase();
+                let mut rebuilt = String::with_capacity(s.len());
+                let mut i = 0;
+                let s_lc = s.to_ascii_lowercase();
+                while let Some(pos) = s_lc[i..].find(&re_lc) {
+                    rebuilt.push_str(&s[i..i + pos]);
+                    rebuilt.push_str(&val);
+                    i += pos + re_lc.len();
+                }
+                rebuilt.push_str(&s[i..]);
+                s = rebuilt;
+            }
+        }
+    }
+    s
+}
+
+fn extract_clean_reg_path_lc(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.len() < 4 || !trimmed.contains('\\') {
+        return None;
+    }
+    let expanded = expand_env_vars_simple(trimmed);
+    let mut clean = expanded.trim().trim_matches('"').to_string();
+    if let Some((before_comma, _)) = clean.rsplit_once(',') {
+        let bc = before_comma.trim().trim_matches('"');
+        if bc.contains('\\') {
+            clean = bc.to_string();
+        }
+    }
+    for ext in [".exe", ".dll", ".ocx", ".tlb", ".cpl", ".scr"] {
+        let lc = clean.to_ascii_lowercase();
+        if let Some(pos) = lc.find(ext) {
+            let after = pos + ext.len();
+            if after == lc.len() || matches!(lc.as_bytes()[after], b' ' | b'"' | b',' | b'/') {
+                clean.truncate(after);
+                break;
+            }
+        }
+    }
+    let clean_lc = clean.trim_end_matches(['\\', '/']).to_ascii_lowercase();
+    if clean_lc.len() < 4 {
+        None
+    } else {
+        Some(clean_lc)
+    }
+}
+
 fn path_matches_app(cand_path_lc: &str, app: &AppEntry, exe_names: &HashSet<String>) -> bool {
     if let Some(loc) = app.install_location.as_ref() {
-        if !is_system_directory(loc) {
+        if !is_system_directory(loc) && !is_known_user_folder(loc) {
             let loc_lc = norm_path_str(loc);
-            if loc_lc.len() > 5
-                && (cand_path_lc == loc_lc
+            if loc_lc.len() > 5 {
+                let tail = loc_lc.trim_start_matches("c:");
+                if cand_path_lc == loc_lc
                     || cand_path_lc.starts_with(&format!("{loc_lc}\\"))
-                    || cand_path_lc.contains(&format!("\\{}\\", loc_lc.trim_start_matches("c:\\"))))
-            {
-                return true;
+                    || (tail.len() > 5 && contains_path_with_boundary(cand_path_lc, tail))
+                {
+                    return true;
+                }
             }
         }
     }
@@ -162,6 +276,13 @@ fn common_drive_roots() -> Vec<PathBuf> {
         push(p.clone());
         push(p.join(r"Microsoft\Windows\Start Menu\Programs"));
     }
+    for dir in shortcut_shell_dirs() {
+        // CSIDL_PROGRAMS / CSIDL_COMMON_PROGRAMS cover Start Menu\Programs in localized shells.
+        let lc = norm_path_str(&dir);
+        if lc.contains("start menu\\programs") || lc.contains("menú inicio\\programas") {
+            push(dir);
+        }
+    }
     roots
 }
 
@@ -201,7 +322,7 @@ struct ShortcutEntry {
 }
 
 fn collect_all_shortcuts() -> Vec<ShortcutEntry> {
-    let mut dirs = Vec::new();
+    let mut dirs = shortcut_shell_dirs();
     for var in ["APPDATA", "ProgramData", "USERPROFILE", "PUBLIC"] {
         if let Some(base) = std::env::var_os(var) {
             let b = PathBuf::from(base);
@@ -211,19 +332,28 @@ fn collect_all_shortcuts() -> Vec<ShortcutEntry> {
         }
     }
     let mut out = Vec::new();
+    let mut visited_dirs = HashSet::new();
     let mut stack = dirs;
     let mut guard = 0usize;
     while let Some(d) = stack.pop() {
-        if !d.is_dir() || guard > 500 {
+        if guard > 600 || !visited_dirs.insert(norm_path_str(&d)) || !d.is_dir() {
             continue;
         }
         guard += 1;
         if let Ok(rd) = std::fs::read_dir(&d) {
             for ent in rd.flatten() {
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = ent.path();
-                if p.is_dir() {
+                if ft.is_dir() {
                     stack.push(p);
-                } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+                } else if ft.is_file()
+                    && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                {
                     if let Some(t) = resolve_lnk_target(&p) {
                         out.push(ShortcutEntry {
                             lnk_path: p,
@@ -277,17 +407,59 @@ impl JunkManager {
             return Vec::new();
         }
         let total = targets.len();
+        let first_name = targets[0].display_name.clone();
         on_progress(JunkScanProgress {
             completed: 0,
             total,
-            current_item: targets[0].display_name.clone(),
-            sub_percent: 10,
+            current_item: first_name.clone(),
+            sub_percent: 5,
         });
 
-        // Shared system-wide indexes built once
+        // Shared system-wide indexes built once (matching BCU `IJunkCreator.Setup`).
         let drive_roots = common_drive_roots();
+        let drive_index = DriveDirIndex::build(&drive_roots);
+        on_progress(JunkScanProgress {
+            completed: 0,
+            total,
+            current_item: first_name.clone(),
+            sub_percent: 18,
+        });
+
         let prefetch = PrefetchIndex::build();
         let shortcuts = collect_all_shortcuts();
+        on_progress(JunkScanProgress {
+            completed: 0,
+            total,
+            current_item: first_name.clone(),
+            sub_percent: 30,
+        });
+
+        let software_index = SoftwareRegIndex::build();
+        on_progress(JunkScanProgress {
+            completed: 0,
+            total,
+            current_item: first_name.clone(),
+            sub_percent: 45,
+        });
+
+        let need_com_scan = targets.iter().any(|app| {
+            app.uninstaller_kind != UninstallerType::StoreApp
+                && app
+                    .install_location
+                    .as_ref()
+                    .is_some_and(|loc| norm_path_str(loc).len() > 6)
+        });
+        let com_index = if need_com_scan {
+            ComIndex::build()
+        } else {
+            ComIndex::default()
+        };
+        on_progress(JunkScanProgress {
+            completed: 0,
+            total,
+            current_item: first_name.clone(),
+            sub_percent: 58,
+        });
 
         let fw_vals = read_reg_values_map(
             RegHive::LocalMachine,
@@ -367,23 +539,39 @@ impl JunkManager {
             })
             .collect();
 
-        let audio_subs = enum_reg_subkeys(
+        let audio_entries: Vec<(String, String)> = enum_reg_subkeys(
             RegHive::CurrentUser,
             r"SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore",
             RegView::Default,
-        );
+        )
+        .into_iter()
+        .filter_map(|sub| {
+            let sk = format!(
+                r"SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore\{sub}"
+            );
+            read_reg_named_string(RegHive::CurrentUser, &sk, RegView::Default, "")
+                .map(|def| (sub, def.to_ascii_lowercase()))
+        })
+        .collect();
 
-        let eventlog_subs = enum_reg_subkeys(
+        let eventlog_entries: Vec<(String, String)> = enum_reg_subkeys(
             RegHive::LocalMachine,
             r"SYSTEM\CurrentControlSet\Services\EventLog\Application",
             RegView::Key64,
-        );
+        )
+        .into_iter()
+        .filter_map(|sub| {
+            let sk = format!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\{sub}");
+            read_reg_named_string(RegHive::LocalMachine, &sk, RegView::Key64, "EventMessageFile")
+                .map(|msg| (sk, msg.to_ascii_lowercase()))
+        })
+        .collect();
 
         on_progress(JunkScanProgress {
             completed: 0,
             total,
-            current_item: targets[0].display_name.clone(),
-            sub_percent: 45,
+            current_item: first_name,
+            sub_percent: 65,
         });
 
         let done_counter = AtomicUsize::new(0);
@@ -472,11 +660,8 @@ impl JunkManager {
                     }
                 }
 
-                // 3. CommonDriveJunkScanner (AppData, LocalLow, ProgramData, VirtualStore, Start Menu, Program Files)
-                let mut drv_nodes = Vec::new();
-                for root in &drive_roots {
-                    scan_common_drive_dir(root, 0, app, &others, &mut drv_nodes);
-                }
+                // 3. CommonDriveJunkScanner (pre-indexed AppData, LocalLow, ProgramData, VirtualStore, Start Menu, Program Files)
+                let drv_nodes = drive_index.match_app(app, all_apps, &others);
                 for node in drv_nodes {
                     push_with_store_penalty(&mut nodes, node);
                 }
@@ -668,44 +853,39 @@ impl JunkManager {
                     }
                 }
 
-                // 10. AudioPolicyConfigScanner
+                // 10. AudioPolicyConfigScanner (pre-cached)
                 if let Some(inst) = app.install_location.as_ref() {
-                    let inst_unrooted = norm_path_str(inst);
-                    let tail = inst_unrooted.strip_prefix("c:").unwrap_or(&inst_unrooted);
-                    if tail.len() > 5 {
-                        for sub in &audio_subs {
-                            let sk = format!(
-                                r"SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore\{sub}"
-                            );
-                            if let Some(vals) = read_reg_values_map(RegHive::CurrentUser, &sk, RegView::Default) {
-                                if let Some((_, def)) = vals.get("") {
-                                    if def.as_str().is_some_and(|s| s.to_ascii_lowercase().contains(tail)) {
-                                        let mut conf = ConfidenceScore::default();
-                                        conf.parts.push(rec_explicit_connection());
-                                        push_with_store_penalty(
-                                            &mut nodes,
-                                            JunkNode {
-                                                id: format!("audio::{}::{}", app.id, sub),
-                                                app_id: app.id.clone(),
-                                                app_name: app.display_name.clone(),
-                                                category: "Audio Policy Config",
-                                                scanner: "AudioPolicyConfigScanner",
-                                                kind: JunkKind::RegistryKey {
-                                                    full_path: format!("HKEY_CURRENT_USER\\{sk}"),
-                                                },
-                                                confidence: conf,
-                                                selected: false,
+                    if !is_system_directory(inst) && !is_known_user_folder(inst) {
+                        let inst_unrooted = norm_path_str(inst);
+                        let tail = inst_unrooted.strip_prefix("c:").unwrap_or(&inst_unrooted);
+                        if tail.len() > 5 {
+                            for (sub, def_lc) in &audio_entries {
+                                if contains_path_with_boundary(def_lc, tail) {
+                                    let sk = format!(
+                                        r"SOFTWARE\Microsoft\Internet Explorer\LowRegistry\Audio\PolicyConfig\PropertyStore\{sub}"
+                                    );
+                                    let mut conf = ConfidenceScore::default();
+                                    conf.parts.push(rec_explicit_connection());
+                                    push_with_store_penalty(
+                                        &mut nodes,
+                                        JunkNode {
+                                            id: format!("audio::{}::{}", app.id, sub),
+                                            app_id: app.id.clone(),
+                                            app_name: app.display_name.clone(),
+                                            category: "Audio Policy Config",
+                                            scanner: "AudioPolicyConfigScanner",
+                                            kind: JunkKind::RegistryKey {
+                                                full_path: format!("HKEY_CURRENT_USER\\{sk}"),
                                             },
-                                        );
-                                    }
+                                            confidence: conf,
+                                            selected: false,
+                                        },
+                                    );
                                 }
                             }
                         }
                     }
                 }
-
-                // 11. ComScanner (targeted CLSID check via install_location match if small CLSID scan)
-                // Also scanned via EventLog, FirewallRules, HeapLeak, InstallerFolders, RegisteredApps, SoftwareRegKey, Tracing, UninstallerKey, UserAssist:
 
                 // 12 & 19. DebugTracingScanner & TracingScanner
                 for sub in &tracing_subs {
@@ -741,33 +921,26 @@ impl JunkManager {
                     }
                 }
 
-                // 13. EventLogScanner
-                for sub in &eventlog_subs {
-                    let sk = format!(r"SYSTEM\CurrentControlSet\Services\EventLog\Application\{sub}");
-                    if let Some(vals) = read_reg_values_map(RegHive::LocalMachine, &sk, RegView::Key64) {
-                        let hit = vals
-                            .get("eventmessagefile")
-                            .and_then(|(_, v)| v.as_str())
-                            .is_some_and(|s| path_matches_app(&s.to_ascii_lowercase(), app, &exe_names));
-                        if hit {
-                            let mut conf = ConfidenceScore::default();
-                            conf.parts.push(rec_explicit_connection());
-                            push_with_store_penalty(
-                                &mut nodes,
-                                JunkNode {
-                                    id: format!("evlog::{}::{}", app.id, sub),
-                                    app_id: app.id.clone(),
-                                    app_name: app.display_name.clone(),
-                                    category: "Event Log Sources",
-                                    scanner: "EventLogScanner",
-                                    kind: JunkKind::RegistryKey {
-                                        full_path: format!("HKEY_LOCAL_MACHINE\\{sk}"),
-                                    },
-                                    confidence: conf,
-                                    selected: false,
+                // 13. EventLogScanner (pre-cached)
+                for (sk, msg_lc) in &eventlog_entries {
+                    if path_matches_app(msg_lc, app, &exe_names) {
+                        let mut conf = ConfidenceScore::default();
+                        conf.parts.push(rec_explicit_connection());
+                        push_with_store_penalty(
+                            &mut nodes,
+                            JunkNode {
+                                id: format!("evlog::{}::{}", app.id, sk),
+                                app_id: app.id.clone(),
+                                app_name: app.display_name.clone(),
+                                category: "Event Log Sources",
+                                scanner: "EventLogScanner",
+                                kind: JunkKind::RegistryKey {
+                                    full_path: format!("HKEY_LOCAL_MACHINE\\{sk}"),
                                 },
-                            );
-                        }
+                                confidence: conf,
+                                selected: false,
+                            },
+                        );
                     }
                 }
 
@@ -858,13 +1031,16 @@ impl JunkManager {
                 for (hive, map) in &reg_apps_maps {
                     for (_, (orig_name, val_data)) in map {
                         let cap_path = val_data.as_str().unwrap_or("");
-                        if generate_confidence(app, orig_name, None, 0).is_some()
-                            || cap_path
-                                .to_ascii_lowercase()
-                                .contains(&app.display_name_trimmed().to_ascii_lowercase())
-                        {
-                            let mut conf = generate_confidence(app, orig_name, None, 0)
-                                .unwrap_or_default();
+                        let name_conf = generate_confidence(app, orig_name, None, 0);
+                        let cap_seg_hit = name_conf.is_none()
+                            && cap_path.split('\\').any(|seg| {
+                                !matches!(
+                                    seg.to_ascii_lowercase().as_str(),
+                                    "software" | "clients" | "capabilities" | "wow6432node" | ""
+                                ) && generate_confidence(app, seg, None, 0).is_some()
+                            });
+                        if name_conf.is_some() || cap_seg_hit {
+                            let mut conf = name_conf.unwrap_or_default();
                             if conf.parts.is_empty() {
                                 conf.parts.push(rec_explicit_connection());
                             }
@@ -913,8 +1089,10 @@ impl JunkManager {
                     }
                 }
 
-                // 18. SoftwareRegKeyScanner (HKCU/HKLM SOFTWARE + Wow6432Node + VirtualStore)
-                scan_software_reg_keys(app, &mut |node| push_with_store_penalty(&mut nodes, node));
+                // 18. SoftwareRegKeyScanner (pre-indexed HKCU/HKLM SOFTWARE + Wow6432Node + VirtualStore)
+                for node in software_index.match_app(app, all_apps, &exe_names) {
+                    push_with_store_penalty(&mut nodes, node);
+                }
 
                 // 20. UninstallerKeySearcher
                 if let Some(rp) = app.registry_path.as_deref() {
@@ -968,13 +1146,15 @@ impl JunkManager {
                     }
                 }
 
-                // 11 (COM CLSID InprocServer32/LocalServer32 pointing inside InstallLocation)
+                // 11. ComScanner (pre-indexed CLSID + TypeLib entries pointing inside InstallLocation)
                 if let Some(loc) = app.install_location.as_ref() {
-                    let loc_lc = norm_path_str(loc);
-                    if loc_lc.len() > 6 && app.uninstaller_kind != UninstallerType::StoreApp {
-                        scan_com_for_install_loc(app, &loc_lc, &mut |node| {
-                            push_with_store_penalty(&mut nodes, node);
-                        });
+                    if !is_system_directory(loc) && !is_known_user_folder(loc) {
+                        let loc_lc = norm_path_str(loc);
+                        if loc_lc.len() > 6 && app.uninstaller_kind != UninstallerType::StoreApp {
+                            for node in com_index.match_app(app, &loc_lc) {
+                                push_with_store_penalty(&mut nodes, node);
+                            }
+                        }
                     }
                 }
 
@@ -1074,42 +1254,119 @@ fn clean_up_results(raw: Vec<JunkNode>) -> Vec<JunkNode> {
     list
 }
 
-fn scan_common_drive_dir(
-    dir: &Path,
+#[derive(Clone)]
+struct IndexedDriveDir {
+    path: PathBuf,
+    name: String,
+    parent_path: PathBuf,
     level: i32,
-    app: &AppEntry,
-    others: &[String],
-    out: &mut Vec<JunkNode>,
-) {
-    if level > 2 || is_system_directory(dir) {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if !p.is_dir() || is_system_directory(&p) || is_known_user_folder(&p) {
-            continue;
+    parent_idx: Option<usize>,
+}
+
+struct DriveDirIndex {
+    dirs: Vec<IndexedDriveDir>,
+}
+
+impl DriveDirIndex {
+    fn build(roots: &[PathBuf]) -> Self {
+        let root_set: HashSet<String> = roots.iter().map(|p| norm_path_str(p)).collect();
+        let mut dirs = Vec::with_capacity(2048);
+        for root in roots {
+            if is_system_directory(root) || !root.is_dir() {
+                continue;
+            }
+            Self::walk_dir(root, 0, None, &root_set, &mut dirs);
         }
-        let name = ent.file_name().to_string_lossy().to_string();
-        let mut matched_node: Option<JunkNode> = None;
-        if let Some(mut conf) = generate_confidence(app, &name, Some(dir), level) {
-            if is_questionable_dir_name(&name) {
-                conf.parts.push(rec_questionable_dir_name());
+        Self { dirs }
+    }
+
+    fn walk_dir(
+        dir: &Path,
+        level: i32,
+        parent_idx: Option<usize>,
+        root_set: &HashSet<String>,
+        out: &mut Vec<IndexedDriveDir>,
+    ) {
+        if level > 2 || is_system_directory(dir) {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
             }
-            if dir_is_still_used(&p, others) {
-                conf.parts.push(rec_dir_still_used());
+            let p = ent.path();
+            if is_system_directory(&p) || is_known_user_folder(&p) {
+                continue;
             }
-            let sz = fast_dir_size_kb(&p);
-            matched_node = Some(JunkNode {
-                id: format!("drv::{}::{}", app.id, norm_path_str(&p)),
+            if level > 0 && root_set.contains(&norm_path_str(&p)) {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().to_string();
+            let idx = out.len();
+            out.push(IndexedDriveDir {
+                path: p.clone(),
+                name,
+                parent_path: dir.to_path_buf(),
+                level,
+                parent_idx,
+            });
+            if level < 2 {
+                Self::walk_dir(&p, level + 1, Some(idx), root_set, out);
+            }
+        }
+    }
+
+    fn match_app(&self, app: &AppEntry, all_apps: &[AppEntry], others: &[String]) -> Vec<JunkNode> {
+        let mut matched: Vec<(usize, ConfidenceScore)> = Vec::new();
+        let mut sub_hit_parents: HashMap<usize, usize> = HashMap::new();
+
+        for (idx, entry) in self.dirs.iter().enumerate() {
+            if let Some(mut conf) = generate_confidence(app, &entry.name, Some(&entry.parent_path), entry.level) {
+                if is_questionable_dir_name(&entry.name) {
+                    conf.parts.push(rec_questionable_dir_name());
+                }
+                if dir_is_still_used(&entry.path, others) {
+                    conf.parts.push(rec_dir_still_used());
+                }
+                if let Some(pidx) = entry.parent_idx {
+                    *sub_hit_parents.entry(pidx).or_insert(0) += 1;
+                }
+                matched.push((idx, conf));
+            }
+        }
+
+        if matched.is_empty() {
+            return Vec::new();
+        }
+
+        let mut names_and_scores: Vec<(String, ConfidenceScore)> = Vec::with_capacity(matched.len());
+        let mut nodes = Vec::with_capacity(matched.len());
+        for (idx, mut conf) in matched {
+            let entry = &self.dirs[idx];
+            if entry.level < 2 && sub_hit_parents.get(&idx).copied().unwrap_or(0) > 0 {
+                let has_files = std::fs::read_dir(&entry.path)
+                    .ok()
+                    .is_some_and(|r| r.flatten().any(|x| x.file_type().is_ok_and(|t| t.is_file())));
+                if !has_files {
+                    conf.parts.push(rec_all_subdirs_matched());
+                }
+            }
+            names_and_scores.push((entry.name.to_ascii_lowercase(), conf.clone()));
+            let sz = fast_dir_size_kb(&entry.path);
+            nodes.push(JunkNode {
+                id: format!("drv::{}::{}", app.id, norm_path_str(&entry.path)),
                 app_id: app.id.clone(),
                 app_name: app.display_name.clone(),
                 category: "Application Data & Files",
                 scanner: "CommonDriveJunkScanner",
                 kind: JunkKind::FileSystem {
-                    path: p.clone(),
+                    path: entry.path.clone(),
                     is_dir: true,
                     size_kb: sz,
                 },
@@ -1118,128 +1375,350 @@ fn scan_common_drive_dir(
             });
         }
 
-        if level < 2 {
-            let before = out.len();
-            scan_common_drive_dir(&p, level + 1, app, others, out);
-            let sub_hits = out.len() - before;
-            if let Some(mut parent_node) = matched_node {
-                let has_files = std::fs::read_dir(&p)
-                    .ok()
-                    .is_some_and(|r| r.flatten().any(|x| x.path().is_file()));
-                if !has_files && sub_hits > 0 {
-                    parent_node.confidence.parts.push(rec_all_subdirs_matched());
-                }
-                out.push(parent_node);
-            }
-        } else if let Some(node) = matched_node {
-            out.push(node);
-        }
+        apply_similar_name_penalties(app, all_apps, &mut nodes, |i| &names_and_scores[i].0);
+        nodes
     }
 }
 
-fn scan_software_reg_keys(app: &AppEntry, emit: &mut impl FnMut(JunkNode)) {
-    const BLACKLIST: &[&str] = &[
-        "microsoft",
-        "wow6432node",
-        "windows",
-        "classes",
-        "clients",
-        "registeredapplications",
-    ];
-    let roots = [
-        (RegHive::CurrentUser, r"SOFTWARE", RegView::Default),
-        (RegHive::LocalMachine, r"SOFTWARE", RegView::Key64),
-        (RegHive::LocalMachine, r"SOFTWARE\Wow6432Node", RegView::Key32),
-        (
-            RegHive::CurrentUser,
-            r"SOFTWARE\Classes\VirtualStore\MACHINE\SOFTWARE",
-            RegView::Default,
-        ),
-    ];
+fn apply_similar_name_penalties<'a, F>(
+    this_app: &AppEntry,
+    all_apps: &[AppEntry],
+    nodes: &mut [JunkNode],
+    name_lc_of: F,
+) where
+    F: Fn(usize) -> &'a str,
+{
+    if nodes.is_empty() {
+        return;
+    }
+    let this_dn = this_app.display_name_trimmed().to_ascii_lowercase();
+    let other_dns: Vec<String> = all_apps
+        .iter()
+        .filter(|a| a.id != this_app.id)
+        .map(|a| a.display_name_trimmed().to_ascii_lowercase())
+        .filter(|n| n.len() > 3 && (this_dn.is_empty() || !n.contains(&this_dn)))
+        .collect();
 
-    for (hive, root_sub, view) in roots {
-        for level0 in enum_reg_subkeys(hive, root_sub, view) {
-            if BLACKLIST.contains(&level0.to_ascii_lowercase().as_str()) {
-                continue;
+    let mut flagged = HashSet::new();
+    for (idx, _) in nodes.iter().enumerate() {
+        let cand = name_lc_of(idx);
+        if cand.len() > 3 && other_dns.iter().any(|od| od.contains(cand)) {
+            flagged.insert(idx);
+        }
+    }
+
+    if nodes.len() >= 2 && !this_dn.is_empty() {
+        let mut overlapping: Vec<(usize, usize, &str)> = (0..nodes.len())
+            .filter_map(|idx| {
+                let cand = name_lc_of(idx);
+                if cand.contains(&this_dn) || this_dn.contains(cand) {
+                    Some((idx, sift4_distance(cand, &this_dn, 100), cand))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        overlapping.sort_by_key(|&(_, dist, _)| dist);
+        if let Some(&(_, _, best_cand)) = overlapping.first() {
+            for &(idx, _, cand) in overlapping.iter().skip(1) {
+                // Never penalize identical-name sibling copies (e.g. HKCU vs HKLM, Roaming vs Local).
+                if cand != best_cand {
+                    flagged.insert(idx);
+                }
             }
-            let sub0 = format!("{root_sub}\\{level0}");
-            let full0 = format!("{}\\{sub0}", hive.prefix());
-            if let Some(conf) = generate_confidence(app, &level0, None, 0) {
-                emit(JunkNode {
-                    id: format!("sw0::{}::{}", app.id, full0),
-                    app_id: app.id.clone(),
-                    app_name: app.display_name.clone(),
-                    category: "Software Registry Keys",
-                    scanner: "SoftwareRegKeyScanner",
-                    kind: JunkKind::RegistryKey { full_path: full0 },
-                    confidence: conf,
-                    selected: false,
+        }
+    }
+
+    for idx in flagged {
+        nodes[idx].confidence.parts.push(rec_similar_named_app());
+    }
+}
+
+struct SoftwareRegEntry {
+    full_path: String,
+    rel_path_lc: String,
+    name: String,
+    parent_name: Option<String>,
+    level: i32,
+    path_values_lc: Vec<String>,
+}
+
+struct SoftwareRegIndex {
+    entries: Vec<SoftwareRegEntry>,
+    by_rel_path_lc: HashMap<String, Vec<usize>>,
+}
+
+impl SoftwareRegIndex {
+    fn build() -> Self {
+        const BLACKLIST: &[&str] = &[
+            "microsoft",
+            "wow6432node",
+            "windows",
+            "classes",
+            "clients",
+            "registeredapplications",
+        ];
+        const PATH_VALUE_NAMES: &[&str] = &[
+            "",
+            "InstallDir",
+            "InstallPath",
+            "InstallLocation",
+            "Install Directory",
+            "Install Folder",
+            "Installation Directory",
+            "Installation Folder",
+            "Install_Dir",
+            "Directory",
+            "Folder",
+            "AppPath",
+            "Path",
+            "Location",
+            "BaseDir",
+            "Home",
+            "ExePath",
+            "Executable",
+            "ProgramPath",
+        ];
+        let roots = [
+            (RegHive::CurrentUser, r"SOFTWARE", RegView::Default),
+            (RegHive::LocalMachine, r"SOFTWARE", RegView::Key64),
+            (RegHive::LocalMachine, r"SOFTWARE\Wow6432Node", RegView::Key32),
+            (
+                RegHive::CurrentUser,
+                r"SOFTWARE\Classes\VirtualStore\MACHINE\SOFTWARE",
+                RegView::Default,
+            ),
+        ];
+
+        let mut entries = Vec::with_capacity(2048);
+        let mut by_rel_path_lc: HashMap<String, Vec<usize>> = HashMap::new();
+
+        for (hive, root_sub, view) in roots {
+            let mut stack: Vec<(String, String, Option<String>, String, i32)> = Vec::new();
+            for l0 in enum_reg_subkeys(hive, root_sub, view) {
+                if BLACKLIST.contains(&l0.to_ascii_lowercase().as_str()) {
+                    continue;
+                }
+                stack.push((format!("{root_sub}\\{l0}"), l0.clone(), None, l0, 0));
+            }
+            while let Some((sub, rel_path, parent_name, name, level)) = stack.pop() {
+                let raw_vals = read_reg_matching_strings(hive, &sub, view, PATH_VALUE_NAMES);
+                let path_values_lc: Vec<String> = raw_vals
+                    .into_iter()
+                    .filter_map(|v| extract_clean_reg_path_lc(&v))
+                    .collect();
+                let rel_path_lc = rel_path.to_ascii_lowercase();
+                let full_path = format!("{}\\{sub}", hive.prefix());
+                let idx = entries.len();
+                by_rel_path_lc.entry(rel_path_lc.clone()).or_default().push(idx);
+                entries.push(SoftwareRegEntry {
+                    full_path,
+                    rel_path_lc,
+                    name: name.clone(),
+                    parent_name: parent_name.clone(),
+                    level,
+                    path_values_lc,
                 });
-            }
 
-            // Check publisher -> product key at level 1 when level0 matches publisher closely
-            let pub_lc = app.publisher_trimmed().to_ascii_lowercase();
-            let l0_lc = level0.to_ascii_lowercase();
-            let pub_matches = !pub_lc.is_empty() && (pub_lc.contains(&l0_lc) || l0_lc.contains(&pub_lc));
-            if pub_matches {
-                for level1 in enum_reg_subkeys(hive, &sub0, view) {
-                    if let Some(mut conf1) = generate_confidence(app, &level1, Some(Path::new(&level0)), 1) {
-                        conf1.parts.push(rec_company_match());
-                        let full1 = format!("{}\\{sub0}\\{level1}", hive.prefix());
-                        emit(JunkNode {
-                            id: format!("sw1::{}::{}", app.id, full1),
-                            app_id: app.id.clone(),
-                            app_name: app.display_name.clone(),
-                            category: "Software Registry Keys",
-                            scanner: "SoftwareRegKeyScanner",
-                            kind: JunkKind::RegistryKey { full_path: full1 },
-                            confidence: conf1,
-                            selected: false,
-                        });
+                if level < 2 {
+                    for child in enum_reg_subkeys(hive, &sub, view) {
+                        if BLACKLIST.contains(&child.to_ascii_lowercase().as_str()) {
+                            continue;
+                        }
+                        stack.push((
+                            format!("{sub}\\{child}"),
+                            format!("{rel_path}\\{child}"),
+                            Some(name.clone()),
+                            child,
+                            level + 1,
+                        ));
                     }
                 }
             }
         }
+
+        Self {
+            entries,
+            by_rel_path_lc,
+        }
+    }
+
+    fn match_app(
+        &self,
+        app: &AppEntry,
+        all_apps: &[AppEntry],
+        exe_names: &HashSet<String>,
+    ) -> Vec<JunkNode> {
+        let mut scores_by_idx: HashMap<usize, ConfidenceScore> = HashMap::new();
+        let pub_lc = app.publisher_trimmed().to_ascii_lowercase();
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let mut conf = generate_confidence(
+                app,
+                &entry.name,
+                entry.parent_name.as_deref().map(Path::new),
+                entry.level,
+            )
+            .unwrap_or_default();
+
+            if !conf.parts.is_empty() && entry.level > 0 {
+                if let Some(pn) = entry.parent_name.as_deref() {
+                    let pn_lc = pn.to_ascii_lowercase();
+                    if !pub_lc.is_empty() && (pub_lc.contains(&pn_lc) || pn_lc.contains(&pub_lc)) {
+                        conf.parts.push(rec_company_match());
+                    }
+                }
+            }
+
+            if entry
+                .path_values_lc
+                .iter()
+                .any(|pv| path_matches_app(pv, app, exe_names))
+            {
+                conf.parts.push(rec_explicit_connection());
+            }
+
+            if !conf.parts.is_empty() {
+                scores_by_idx.insert(idx, conf);
+            }
+        }
+
+        // Upstream `SoftwareRegKeyScanner.ScanRelatedKeys` parity across HKCU/HKLM/Wow6432/VirtualStore.
+        let matched_snapshot: Vec<(usize, ConfidenceScore)> =
+            scores_by_idx.iter().map(|(&k, v)| (k, v.clone())).collect();
+        for (idx, conf) in matched_snapshot {
+            let rel_lc = &self.entries[idx].rel_path_lc;
+            if let Some(siblings) = self.by_rel_path_lc.get(rel_lc) {
+                for &sib_idx in siblings {
+                    if sib_idx == idx {
+                        continue;
+                    }
+                    let target_conf = scores_by_idx.entry(sib_idx).or_default();
+                    for part in &conf.parts {
+                        if !target_conf.parts.iter().any(|p| p.reason == part.reason) {
+                            target_conf.parts.push(part.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut matched_indices: Vec<(usize, ConfidenceScore)> = scores_by_idx.into_iter().collect();
+        matched_indices.sort_by_key(|(idx, _)| *idx);
+        let mut nodes: Vec<JunkNode> = matched_indices
+            .iter()
+            .map(|(idx, conf)| {
+                let entry = &self.entries[*idx];
+                JunkNode {
+                    id: format!("sw{}::{}::{}", entry.level, app.id, entry.full_path),
+                    app_id: app.id.clone(),
+                    app_name: app.display_name.clone(),
+                    category: "Software Registry Keys",
+                    scanner: "SoftwareRegKeyScanner",
+                    kind: JunkKind::RegistryKey {
+                        full_path: entry.full_path.clone(),
+                    },
+                    confidence: conf.clone(),
+                    selected: false,
+                }
+            })
+            .collect();
+
+        let lower_names: Vec<String> = matched_indices
+            .iter()
+            .map(|(idx, _)| self.entries[*idx].name.to_ascii_lowercase())
+            .collect();
+        apply_similar_name_penalties(app, all_apps, &mut nodes, |i| &lower_names[i]);
+        nodes
     }
 }
 
-fn scan_com_for_install_loc(app: &AppEntry, loc_lc: &str, emit: &mut impl FnMut(JunkNode)) {
-    let clsid_roots = [
-        (RegHive::LocalMachine, r"SOFTWARE\Classes\CLSID", RegView::Key64),
-        (RegHive::CurrentUser, r"SOFTWARE\Classes\CLSID", RegView::Default),
-    ];
-    for (hive, base, view) in clsid_roots {
-        for guid in enum_reg_subkeys(hive, base, view) {
-            if !guid.starts_with('{') {
-                continue;
-            }
-            for srv in ["InprocServer32", "LocalServer32"] {
-                let srv_sub = format!("{base}\\{guid}\\{srv}");
-                if let Some(vals) = read_reg_values_map(hive, &srv_sub, view) {
-                    if let Some((_, def)) = vals.get("") {
-                        if let Some(p) = def.as_str() {
-                            if p.to_ascii_lowercase().contains(loc_lc) {
-                                let full = format!("{}\\{base}\\{guid}", hive.prefix());
-                                let mut conf = ConfidenceScore::default();
-                                conf.parts.push(rec_explicit_connection());
-                                conf.parts.push(rec_product_perfect_match());
-                                emit(JunkNode {
-                                    id: format!("com::{}::{}", app.id, full),
-                                    app_id: app.id.clone(),
-                                    app_name: app.display_name.clone(),
-                                    category: "COM Objects (CLSID)",
-                                    scanner: "ComScanner",
-                                    kind: JunkKind::RegistryKey { full_path: full },
-                                    confidence: conf,
-                                    selected: false,
-                                });
+#[derive(Default)]
+struct ComIndex {
+    entries: Vec<(String, String)>,
+}
+
+impl ComIndex {
+    fn build() -> Self {
+        let mut entries = Vec::with_capacity(1024);
+        let classes_roots = [
+            (RegHive::LocalMachine, r"SOFTWARE\Classes", RegView::Key64),
+            (RegHive::LocalMachine, r"SOFTWARE\Classes", RegView::Key32),
+            (RegHive::CurrentUser, r"SOFTWARE\Classes", RegView::Default),
+        ];
+
+        for (hive, classes_base, view) in classes_roots {
+            let clsid_base = format!(r"{classes_base}\CLSID");
+            for guid in enum_reg_subkeys(hive, &clsid_base, view) {
+                if !guid.starts_with('{') || guid.contains("-0000-") {
+                    continue;
+                }
+                for srv in ["InprocServer32", "LocalServer32"] {
+                    let srv_sub = format!(r"{clsid_base}\{guid}\{srv}");
+                    if let Some(raw) = read_reg_named_string(hive, &srv_sub, view, "") {
+                        if let Some(clean_lc) = extract_clean_reg_path_lc(&raw) {
+                            if !is_system_directory(Path::new(&clean_lc)) {
+                                entries.push((
+                                    format!(r"{}\{clsid_base}\{guid}", hive.prefix()),
+                                    clean_lc,
+                                ));
                                 break;
                             }
                         }
                     }
                 }
             }
+
+            let typelib_base = format!(r"{classes_base}\TypeLib");
+            for guid in enum_reg_subkeys(hive, &typelib_base, view) {
+                if !guid.starts_with('{') || guid.contains("-0000-") {
+                    continue;
+                }
+                let guid_sub = format!(r"{typelib_base}\{guid}");
+                if let Some(ver) = enum_reg_subkeys(hive, &guid_sub, view).into_iter().next() {
+                    for plat in ["0\\win32", "0\\win64"] {
+                        let file_sub = format!(r"{guid_sub}\{ver}\{plat}");
+                        if let Some(raw) = read_reg_named_string(hive, &file_sub, view, "") {
+                            if let Some(clean_lc) = extract_clean_reg_path_lc(&raw) {
+                                if !is_system_directory(Path::new(&clean_lc)) {
+                                    entries.push((
+                                        format!(r"{}\{guid_sub}", hive.prefix()),
+                                        clean_lc,
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+
+        Self { entries }
+    }
+
+    fn match_app(&self, app: &AppEntry, loc_lc: &str) -> Vec<JunkNode> {
+        let mut nodes = Vec::new();
+        for (full_key, path_lc) in &self.entries {
+            if path_lc == loc_lc || path_lc.starts_with(&format!("{loc_lc}\\")) {
+                let mut conf = ConfidenceScore::default();
+                conf.parts.push(rec_explicit_connection());
+                conf.parts.push(rec_product_perfect_match());
+                nodes.push(JunkNode {
+                    id: format!("com::{}::{}", app.id, full_key),
+                    app_id: app.id.clone(),
+                    app_name: app.display_name.clone(),
+                    category: "COM Objects (CLSID)",
+                    scanner: "ComScanner",
+                    kind: JunkKind::RegistryKey {
+                        full_path: full_key.clone(),
+                    },
+                    confidence: conf,
+                    selected: false,
+                });
+            }
+        }
+        nodes
     }
 }
 
@@ -1469,5 +1948,107 @@ mod tests {
             &app,
             &exes
         ));
+    }
+
+    #[test]
+    fn test_short_app_name_boundary_and_software_reg_value_match() {
+        let mut cap = AppEntry {
+            id: "cap".to_string(),
+            raw_display_name: Some("Cap".to_string()),
+            display_name: "Cap".to_string(),
+            publisher: "cap".to_string(),
+            display_version: "0.6.0".to_string(),
+            install_date: None,
+            estimated_size_kb: 0,
+            install_location: Some(PathBuf::from(r"C:\Users\hecto\AppData\Local\Cap")),
+            install_source: None,
+            uninstall_string: None,
+            quiet_uninstall_string: None,
+            uninstaller_full_filename: Some(PathBuf::from(
+                r"C:\Users\hecto\AppData\Local\Cap\uninstall.exe",
+            )),
+            uninstaller_location: None,
+            modify_path: None,
+            display_icon: None,
+            about_url: None,
+            comment: None,
+            custom_note: None,
+            parent_key_name: None,
+            registry_key_name: Some("Cap".to_string()),
+            registry_path: None,
+            bundle_provider_key: None,
+            rating_id: None,
+            uninstaller_kind: UninstallerType::Nsis,
+            discovery_source: DiscoverySource::Registry,
+            is_64_bit: MachineType::X64,
+            certificate: CertificateStatus::NotFound,
+            certificate_info: None,
+            system_component: false,
+            is_protected: false,
+            is_registered: true,
+            is_orphaned: false,
+            is_update: false,
+            is_script_tweak: false,
+            is_valid: true,
+            is_web_browser: false,
+            has_startups: false,
+            sorted_executables: vec![
+                PathBuf::from(r"C:\Users\hecto\AppData\Local\Cap\Cap.exe"),
+                PathBuf::from(r"C:\Users\hecto\AppData\Local\Cap\cap-exporter.exe"),
+            ],
+            additional_junk_paths: Vec::new(),
+            icon_bytes: None,
+        };
+        let exes = collect_app_exe_names(&cap);
+        // Must match Cap's own exe & install folder, NEVER CapCut's!
+        assert!(path_matches_app(
+            r"c:\users\hecto\appdata\local\cap\cap.exe",
+            &cap,
+            &exes
+        ));
+        assert!(!path_matches_app(
+            r"c:\users\hecto\appdata\local\capcut\apps\capcut.exe",
+            &cap,
+            &exes
+        ));
+        assert!(contains_path_with_boundary(
+            r"{2}.\device\harddiskvolume3\users\hecto\appdata\local\cap\cap.exe",
+            r"\users\hecto\appdata\local\cap"
+        ));
+        assert!(!contains_path_with_boundary(
+            r"{2}.\device\harddiskvolume3\users\hecto\appdata\local\capcut\apps\capcut.exe",
+            r"\users\hecto\appdata\local\cap"
+        ));
+
+        // Synthetic SoftwareRegIndex check for HKCU\SOFTWARE\cap\Cap + Wow64 sibling propagation
+        let idx = SoftwareRegIndex {
+            entries: vec![
+                SoftwareRegEntry {
+                    full_path: r"HKEY_CURRENT_USER\SOFTWARE\cap\Cap".to_string(),
+                    rel_path_lc: r"cap\cap".to_string(),
+                    name: "Cap".to_string(),
+                    parent_name: Some("cap".to_string()),
+                    level: 1,
+                    path_values_lc: vec![r"c:\users\hecto\appdata\local\cap".to_string()],
+                },
+                SoftwareRegEntry {
+                    full_path: r"HKEY_LOCAL_MACHINE\SOFTWARE\cap\Cap".to_string(),
+                    rel_path_lc: r"cap\cap".to_string(),
+                    name: "Cap".to_string(),
+                    parent_name: Some("cap".to_string()),
+                    level: 1,
+                    path_values_lc: Vec::new(),
+                },
+            ],
+            by_rel_path_lc: HashMap::from([(r"cap\cap".to_string(), vec![0, 1])]),
+        };
+        cap.id = "cap_test".to_string();
+        let found = idx.match_app(&cap, std::slice::from_ref(&cap), &exes);
+        assert_eq!(found.len(), 2);
+        assert!(found.iter().all(|n| n.raw_score() >= 4));
+        assert_eq!(
+            extract_clean_reg_path_lc(r#""C:\Program Files\Demo\App.dll",0"#).as_deref(),
+            Some(r"c:\program files\demo\app.dll")
+        );
     }
 }

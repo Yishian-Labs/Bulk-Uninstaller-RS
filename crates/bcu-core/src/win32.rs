@@ -41,14 +41,17 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
-    RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
     HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WRITE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
     REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
-    ExtractIconExW, SHGetFileInfoW, SHLoadIndirectString, SHFILEINFOW, SHGFI_ICON,
-    SHGFI_LARGEICON,
+    ExtractIconExW, SHGetFileInfoW, SHGetFolderPathW, SHLoadIndirectString, CSIDL_APPDATA,
+    CSIDL_COMMON_APPDATA, CSIDL_COMMON_DESKTOPDIRECTORY, CSIDL_COMMON_PROGRAMS,
+    CSIDL_COMMON_STARTMENU, CSIDL_DESKTOPDIRECTORY, CSIDL_LOCAL_APPDATA, CSIDL_MYDOCUMENTS,
+    CSIDL_PROGRAMS, CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86, CSIDL_STARTMENU, SHFILEINFOW,
+    SHGFI_ICON, SHGFI_LARGEICON,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
@@ -576,6 +579,166 @@ pub fn read_reg_values_map(
         RegCloseKey(hkey);
     }
     Some(map)
+}
+
+fn read_open_reg_string(hkey: HKEY, value_name: &str) -> Option<String> {
+    let name_w = to_wide(value_name);
+    let mut val_type = 0u32;
+    let mut buf = vec![0u8; 1024];
+    let mut data_len = buf.len() as u32;
+    let mut st = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_w.as_ptr(),
+            std::ptr::null(),
+            &mut val_type,
+            buf.as_mut_ptr(),
+            &mut data_len,
+        )
+    };
+    if st == 234 /* ERROR_MORE_DATA */ && data_len > buf.len() as u32 {
+        buf.resize(data_len as usize, 0);
+        st = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name_w.as_ptr(),
+                std::ptr::null(),
+                &mut val_type,
+                buf.as_mut_ptr(),
+                &mut data_len,
+            )
+        };
+    }
+    if st != ERROR_SUCCESS || !matches!(val_type, REG_SZ | REG_EXPAND_SZ) {
+        return None;
+    }
+    let slice = &buf[..data_len as usize];
+    let wide: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let s = from_wide_nul(&wide);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Reads a single string value (`""` for `(Default)`) from a registry key without enumerating other values.
+pub fn read_reg_named_string(
+    hive: RegHive,
+    subkey: &str,
+    view: RegView,
+    value_name: &str,
+) -> Option<String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            hive.as_hkey(),
+            subkey_w.as_ptr(),
+            0,
+            view.sam_flags(),
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    let res = read_open_reg_string(hkey, value_name);
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    res
+}
+
+/// Opens a registry key once and collects any non-empty string values matching `value_names`.
+pub fn read_reg_matching_strings(
+    hive: RegHive,
+    subkey: &str,
+    view: RegView,
+    value_names: &[&str],
+) -> Vec<String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            hive.as_hkey(),
+            subkey_w.as_ptr(),
+            0,
+            view.sam_flags(),
+            &mut hkey,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for &name in value_names {
+        if let Some(val) = read_open_reg_string(hkey, name) {
+            out.push(val);
+        }
+    }
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    out
+}
+
+/// Resolves a Windows Shell folder path using `SHGetFolderPathW` (handles OneDrive redirection & localized folders).
+pub fn get_known_folder_path(csidl: i32) -> Option<PathBuf> {
+    let mut buf = [0u16; 320];
+    let hr = unsafe { SHGetFolderPathW(std::ptr::null_mut(), csidl, std::ptr::null_mut(), 0, buf.as_mut_ptr()) };
+    if hr != 0 {
+        return None;
+    }
+    let s = from_wide_nul(&buf);
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Known user/system shell folder paths returned by `SHGetFolderPathW`.
+pub fn known_user_shell_dirs() -> Vec<PathBuf> {
+    let csidls = [
+        CSIDL_DESKTOPDIRECTORY,
+        CSIDL_COMMON_DESKTOPDIRECTORY,
+        CSIDL_PROGRAMS,
+        CSIDL_COMMON_PROGRAMS,
+        CSIDL_STARTMENU,
+        CSIDL_COMMON_STARTMENU,
+        CSIDL_APPDATA,
+        CSIDL_LOCAL_APPDATA,
+        CSIDL_COMMON_APPDATA,
+        CSIDL_PROGRAM_FILES,
+        CSIDL_PROGRAM_FILESX86,
+        CSIDL_MYDOCUMENTS,
+    ];
+    csidls
+        .iter()
+        .filter_map(|&c| get_known_folder_path(c as i32))
+        .collect()
+}
+
+/// Shortcut & Start Menu / Desktop directories resolved via Windows Shell Known Folders.
+pub fn shortcut_shell_dirs() -> Vec<PathBuf> {
+    let csidls = [
+        CSIDL_DESKTOPDIRECTORY,
+        CSIDL_COMMON_DESKTOPDIRECTORY,
+        CSIDL_PROGRAMS,
+        CSIDL_COMMON_PROGRAMS,
+        CSIDL_STARTMENU,
+        CSIDL_COMMON_STARTMENU,
+    ];
+    csidls
+        .iter()
+        .filter_map(|&c| get_known_folder_path(c as i32))
+        .collect()
 }
 
 /// Reads exact PE COFF `Machine` field via DOS `e_lfanew` at `0x3C`
