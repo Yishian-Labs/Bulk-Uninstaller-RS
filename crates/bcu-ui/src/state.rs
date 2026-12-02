@@ -5,7 +5,7 @@ use bcu_core::{
     discover_installed_apps, export_batch_script, export_store_ps1, format_clipboard_template,
     format_kb, sort_app_indices, win32, AppEntry, AppField, BasicFilterState, ComparisonMethod,
     ConfidenceLevel, DiscoveryConfig, Filter, FilterCondition, FilterPreset, RowCategoryColor,
-    SortColumn, UninstallList, UninstallerType,
+    SortColumn, TreemapRect, UninstallList, UninstallerType,
 };
 use bcu_core::junk::{
     delete_junk_nodes, export_junk_reg_backup, JunkCleanupReport, JunkManager, JunkNode,
@@ -21,7 +21,7 @@ use bcu_core::uninstaller::{
     terminate_processes, BulkUninstallEntry, RestorePointsMode, RunningAppProcess, TaskControl,
     TargetMatchResult, UninstallProgressSnapshot, UninstallStatus, UninstallationSettings,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -272,11 +272,18 @@ pub enum Message {
     CleanSelectedJunk,
 }
 
+pub struct TreemapCache {
+    pub key: (u64, bool, i32, i32),
+    pub rects: Vec<TreemapRect>,
+}
+
 pub struct BulkUninstallerApp {
     pub section: NavSection,
     pub apps: Vec<AppEntry>,
     pub icon_cache: HashMap<String, EncodedImage>,
     pub filtered_indices: Vec<usize>,
+    pub filtered_apps_snapshot: Rc<Vec<AppEntry>>,
+    pub filter_revision: u64,
     pub list_revision: u64,
     pub is_scanning: bool,
 
@@ -340,34 +347,36 @@ pub struct BulkUninstallerApp {
     pub status_note: String,
     pub window_size: WindowSize,
     pub table_scroll_ref: ElementRef<ScrollView>,
+    pub table_hdr_h_scroll_ref: ElementRef<ScrollView>,
     pub table_scroll_metrics: Rc<Cell<ScrollViewMetrics>>,
     pub _table_scroll_obs: ElementObservation,
-    pub table_h_scroll_ref: ElementRef<ScrollView>,
-    pub table_h_scroll_metrics: Rc<Cell<ScrollViewMetrics>>,
-    pub _table_h_scroll_obs: ElementObservation,
     pub pending_h_scroll_x: Option<f64>,
     pub last_h_wheel_at: Option<Instant>,
+    pub treemap_cache: RefCell<Option<TreemapCache>>,
 }
 
 impl BulkUninstallerApp {
     pub fn new(apps_init: bool) -> Self {
         let table_scroll_ref = ElementRef::<ScrollView>::new();
+        let table_hdr_h_scroll_ref = ElementRef::<ScrollView>::new();
         let table_scroll_metrics = Rc::new(Cell::new(ScrollViewMetrics::default()));
         let metrics_cell = Rc::clone(&table_scroll_metrics);
+        let hdr_sync_ref = table_hdr_h_scroll_ref.clone();
+        let last_hdr_x = Rc::new(Cell::new(-1.0_f64));
         let _table_scroll_obs = table_scroll_ref.observe_view(move |m| {
             metrics_cell.set(m);
-        });
-        let table_h_scroll_ref = ElementRef::<ScrollView>::new();
-        let table_h_scroll_metrics = Rc::new(Cell::new(ScrollViewMetrics::default()));
-        let h_metrics_cell = Rc::clone(&table_h_scroll_metrics);
-        let _table_h_scroll_obs = table_h_scroll_ref.observe_view(move |m| {
-            h_metrics_cell.set(m);
+            if (m.horizontal_offset - last_hdr_x.get()).abs() > 0.25 {
+                last_hdr_x.set(m.horizontal_offset);
+                let _ = hdr_sync_ref.request_scroll_to(m.horizontal_offset, 0.0, false, |_| {});
+            }
         });
         Self {
             section: NavSection::Applications,
             apps: Vec::new(),
             icon_cache: HashMap::new(),
             filtered_indices: Vec::new(),
+            filtered_apps_snapshot: Rc::new(Vec::new()),
+            filter_revision: 1,
             list_revision: 1,
             is_scanning: apps_init,
             selected_ids: HashSet::new(),
@@ -423,13 +432,12 @@ impl BulkUninstallerApp {
                 height: 860.0,
             },
             table_scroll_ref,
+            table_hdr_h_scroll_ref,
             table_scroll_metrics,
             _table_scroll_obs,
-            table_h_scroll_ref,
-            table_h_scroll_metrics,
-            _table_h_scroll_obs,
             pending_h_scroll_x: None,
             last_h_wheel_at: None,
+            treemap_cache: RefCell::new(None),
         }
     }
 
@@ -526,6 +534,17 @@ impl BulkUninstallerApp {
             .collect();
 
         sort_app_indices(&mut self.filtered_indices, &self.apps, self.sort_col, self.sort_asc);
+        let snap: Vec<AppEntry> = self
+            .filtered_indices
+            .iter()
+            .map(|&idx| {
+                let mut e = self.apps[idx].clone();
+                e.icon_bytes = None;
+                e
+            })
+            .collect();
+        self.filtered_apps_snapshot = Rc::new(snap);
+        self.filter_revision = self.filter_revision.wrapping_add(1);
         self.list_revision = self.list_revision.wrapping_add(1);
     }
 
@@ -593,7 +612,13 @@ impl BulkUninstallerApp {
                     self.filtered_indices.len()
                 );
             }
-            Message::WindowResized(size) => self.window_size = size,
+            Message::WindowResized(size) => {
+                if (size.width - self.window_size.width).abs() >= 1.0
+                    || (size.height - self.window_size.height).abs() >= 1.0
+                {
+                    self.window_size = size;
+                }
+            }
             Message::SelectApp { id, toggle } => {
                 self.apply_app_selection(&id, toggle);
             }
@@ -603,7 +628,7 @@ impl BulkUninstallerApp {
             }
             Message::HorizontalScrollWheel(delta) => {
                 if self.section == NavSection::Applications && self.dialog == ActiveDialog::None {
-                    let m = self.table_h_scroll_metrics.get();
+                    let m = self.table_scroll_metrics.get();
                     let max_x = (m.extent_width - m.viewport_width).max(0.0);
                     let now = Instant::now();
                     let base_x = match (self.pending_h_scroll_x, self.last_h_wheel_at) {
@@ -620,7 +645,7 @@ impl BulkUninstallerApp {
                     };
                     self.pending_h_scroll_x = Some(target_x);
                     self.last_h_wheel_at = Some(now);
-                    let _ = self.table_h_scroll_ref.request_scroll_to(
+                    let _ = self.table_scroll_ref.request_scroll_to(
                         target_x,
                         m.vertical_offset,
                         false,

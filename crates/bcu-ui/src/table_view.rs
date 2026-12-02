@@ -2,14 +2,15 @@
 //! interactive squarified Treemap, and Color Legend.
 
 use crate::menus::build_row_context_menu;
-use crate::state::{BulkUninstallerApp, Message};
+use crate::state::{BulkUninstallerApp, Message, TreemapCache};
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
-    compute_squarified_layout, format_kb, AppEntry, RowCategoryColor, SortColumn, TreemapInput,
+    compute_squarified_layout, format_kb, AppEntry, CertificateStatus, RowCategoryColor,
+    SortColumn, TreemapInput, TreemapRect, UninstallerType,
 };
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 use windows_reactor::*;
 
 pub fn build_table_and_treemap(
@@ -82,12 +83,7 @@ pub fn build_table_and_treemap(
         .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
         .content(Grid::new().columns(header_cols.clone()).column_spacing(10.0).children(header_cells));
 
-    let apps_snapshot: Rc<Vec<AppEntry>> = Rc::new(
-        app.filtered_indices
-            .iter()
-            .map(|&idx| app.apps[idx].clone())
-            .collect(),
-    );
+    let apps_snapshot = Rc::clone(&app.filtered_apps_snapshot);
     let selected_ids = Rc::new(app.selected_ids.clone());
     let icon_cache = Rc::new(app.icon_cache.clone());
     let use_checkboxes = app.use_checkboxes;
@@ -230,32 +226,26 @@ pub fn build_table_and_treemap(
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
         .corner_radius(CornerRadius::new(6.0, 6.0, 6.0, 6.0))
         .on_pointer_entered(|_| TABLE_HOVERED.store(true, Ordering::Relaxed))
-        .on_pointer_moved(|_| TABLE_HOVERED.store(true, Ordering::Relaxed))
         .on_pointer_exited(|_| TABLE_HOVERED.store(false, Ordering::Relaxed))
         .content(
-            ScrollView::new()
-                .element_ref(&app.table_h_scroll_ref)
-                .content_orientation(ScrollingContentOrientation::Horizontal)
-                .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Auto)
-                .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
-                .content(
-                    Grid::new()
-                        .rows([GridLength::Auto, GridLength::STAR])
-                        .children((
-                            table_header.grid_row(0),
-                            ScrollView::new()
-                                .grid_row(1)
-                                .element_ref(&app.table_scroll_ref)
-                                .content_orientation(ScrollingContentOrientation::Vertical)
-                                .horizontal_scroll_bar_visibility(
-                                    ScrollingScrollBarVisibility::Hidden,
-                                )
-                                .vertical_scroll_bar_visibility(
-                                    ScrollingScrollBarVisibility::Auto,
-                                )
-                                .content(ItemsRepeater::new().virtual_source(virtual_rows)),
-                        )),
-                ),
+            Grid::new()
+                .rows([GridLength::Auto, GridLength::STAR])
+                .children((
+                    ScrollView::new()
+                        .grid_row(0)
+                        .element_ref(&app.table_hdr_h_scroll_ref)
+                        .content_orientation(ScrollingContentOrientation::Horizontal)
+                        .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+                        .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+                        .content(table_header),
+                    ScrollView::new()
+                        .grid_row(1)
+                        .element_ref(&app.table_scroll_ref)
+                        .content_orientation(ScrollingContentOrientation::Both)
+                        .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
+                        .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
+                        .content(ItemsRepeater::new().virtual_source(virtual_rows)),
+                )),
         );
 
     let mut rows_spec = vec![GridLength::STAR];
@@ -354,42 +344,93 @@ fn build_treemap_card(
     apps_snapshot: &[AppEntry],
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> Border {
+    const MAX_NAMED_TILES: usize = 60;
     let sidebar_w = if app.show_sidebar { 310.0 } else { 0.0 };
     let treemap_w = (app.window_size.width - sidebar_w - 110.0).max(360.0);
-    let treemap_h = 185.0;
+    let treemap_h = 120.0;
+    let cache_key = (
+        app.filter_revision,
+        app.treemap_log_scale,
+        treemap_w.round() as i32,
+        treemap_h as i32,
+    );
 
-    let inputs: Vec<TreemapInput> = apps_snapshot
+    let rects: Vec<TreemapRect> = {
+        let mut cache_ref = app.treemap_cache.borrow_mut();
+        if let Some(cached) = cache_ref.as_ref().filter(|c| c.key == cache_key) {
+            cached.rects.clone()
+        } else {
+            let mut sized: Vec<&AppEntry> = apps_snapshot
+                .iter()
+                .filter(|item| item.estimated_size_kb > 0)
+                .collect();
+            sized.sort_by(|a, b| b.estimated_size_kb.cmp(&a.estimated_size_kb));
+
+            let mut inputs: Vec<TreemapInput> = sized
+                .iter()
+                .take(MAX_NAMED_TILES)
+                .map(|item| TreemapInput {
+                    id: item.id.clone(),
+                    label: item.display_name.clone(),
+                    size_kb: item.estimated_size_kb,
+                    uninstaller_kind: item.uninstaller_kind,
+                    certificate: item.certificate,
+                    is_orphaned: item.is_orphaned,
+                    is_valid: item.is_valid,
+                })
+                .collect();
+
+            if sized.len() > MAX_NAMED_TILES {
+                let tail = &sized[MAX_NAMED_TILES..];
+                let tail_kb: u64 = tail.iter().map(|a| a.estimated_size_kb).sum();
+                if tail_kb > 0 {
+                    inputs.push(TreemapInput {
+                        id: "__others__".to_string(),
+                        label: format!("Others ({} apps)", tail.len()),
+                        size_kb: tail_kb,
+                        uninstaller_kind: UninstallerType::Unknown,
+                        certificate: CertificateStatus::NotFound,
+                        is_orphaned: false,
+                        is_valid: true,
+                    });
+                }
+            }
+
+            let computed =
+                compute_squarified_layout(treemap_w, treemap_h, &inputs, app.treemap_log_scale);
+            *cache_ref = Some(TreemapCache {
+                key: cache_key,
+                rects: computed.clone(),
+            });
+            computed
+        }
+    };
+
+    let by_id: HashMap<&str, &AppEntry> = apps_snapshot
         .iter()
-        .map(|item| TreemapInput {
-            id: item.id.clone(),
-            label: item.display_name.clone(),
-            size_kb: item.estimated_size_kb,
-            uninstaller_kind: item.uninstaller_kind,
-            certificate: item.certificate,
-            is_orphaned: item.is_orphaned,
-            is_valid: item.is_valid,
-        })
+        .map(|a| (a.id.as_str(), a))
         .collect();
-
-    let rects = compute_squarified_layout(treemap_w, treemap_h, &inputs, app.treemap_log_scale);
     let sender = context.sender();
 
     let blocks: Vec<View> = rects
         .into_iter()
+        .filter(|r| r.width >= 4.0 && r.height >= 4.0)
         .map(|r| {
-            let is_sel = app.selected_ids.contains(&r.item.id);
-            let fill = apps_snapshot
-                .iter()
-                .find(|a| a.id == r.item.id)
-                .map(|a| app.treemap_fill(a, is_sel))
-                .unwrap_or(Color::argb(240, 118, 152, 198));
+            let is_others = r.item.id == "__others__";
+            let is_sel = !is_others && app.selected_ids.contains(&r.item.id);
+            let fill = if is_others {
+                Color::argb(210, 100, 116, 139)
+            } else {
+                by_id
+                    .get(r.item.id.as_str())
+                    .map(|a| app.treemap_fill(a, is_sel))
+                    .unwrap_or(Color::argb(240, 118, 152, 198))
+            };
             let tip = format!("{} — {}", r.item.label, format_kb(r.item.size_kb));
             let id_click = r.item.id.clone();
-            let id_menu = r.item.id.clone();
             let s_click = sender.clone();
-            let s_menu = sender.clone();
 
-            let inner: View = if r.width >= 58.0 && r.height >= 24.0 {
+            let inner: View = if r.width >= 56.0 && r.height >= 22.0 {
                 TextBlock::new()
                     .text(&r.item.label)
                     .font_size(11.0)
@@ -400,7 +441,7 @@ fn build_treemap_card(
                 Border::new().into()
             };
 
-            Border::new()
+            let mut tile = Border::new()
                 .canvas_left(r.x + 1.0)
                 .canvas_top(r.y + 1.0)
                 .width((r.width - 2.0).max(1.0))
@@ -409,24 +450,34 @@ fn build_treemap_card(
                 .background(fill)
                 .border_brush(Color::argb(180, 18, 18, 22))
                 .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-                .corner_radius(CornerRadius::new(3.0, 3.0, 3.0, 3.0))
-                .opacity_transition(Duration::from_millis(160))
-                .on_pointer_pressed(move |ev: PointerEventInfo| {
+                .corner_radius(CornerRadius::new(2.0, 2.0, 2.0, 2.0))
+                .content(inner);
+
+            if !is_others {
+                tile = tile.on_pointer_pressed(move |ev: PointerEventInfo| {
                     if ev.is_left_button_pressed {
                         let _ = s_click.send(Message::SelectFromTreemap {
                             id: id_click.clone(),
                             toggle: ev.modifiers.contains(InputModifiers::CONTROL),
                         });
                     }
-                })
-                .content(inner)
-                .tooltip(tip)
-                .menu(build_row_context_menu(id_menu, app.advanced_mode, s_menu))
+                });
+            }
+
+            if is_sel {
+                tile.tooltip(tip).menu(build_row_context_menu(
+                    r.item.id,
+                    app.advanced_mode,
+                    sender.clone(),
+                ))
+            } else {
+                tile.tooltip(tip)
+            }
         })
         .collect();
 
     Border::new()
-        .padding(Thickness::new(8.0, 8.0, 8.0, 8.0))
+        .padding(Thickness::new(8.0, 5.0, 8.0, 6.0))
         .background(ThemeBrush::CardBackground)
         .border_brush(ThemeBrush::CardStroke)
         .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
@@ -434,7 +485,7 @@ fn build_treemap_card(
         .content(
             Grid::new()
                 .rows([GridLength::Auto, GridLength::Pixel(treemap_h)])
-                .row_spacing(6.0)
+                .row_spacing(4.0)
                 .children((
                     Grid::new()
                         .grid_row(0)
@@ -453,10 +504,7 @@ fn build_treemap_card(
                                     Message::ToggleLogTreemap(v.unwrap_or(true))
                                 })),
                         )),
-                    Canvas::new()
-                        .grid_row(1)
-                        .children_transitions([ThemeTransition::Reposition])
-                        .children(blocks),
+                    Canvas::new().grid_row(1).children(blocks),
                 )),
         )
 }
