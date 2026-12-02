@@ -249,18 +249,24 @@ fn toolbar_btn(label: &str, glyph: &str, enabled: bool, on_click: Callback<()>) 
         .into()
 }
 
-fn toolbar_sep() -> View {
+fn toolbar_sep(is_dark: bool) -> View {
+    let sep_color = if is_dark {
+        Color::argb(95, 255, 255, 255)
+    } else {
+        Color::argb(75, 0, 0, 0)
+    };
     Border::new()
-        .width(1.0)
-        .height(20.0)
-        .margin(Thickness::xy(4.0, 0.0))
-        .background(ThemeBrush::CardStroke)
+        .width(1.5)
+        .height(22.0)
+        .margin(Thickness::xy(6.0, 0.0))
+        .background(sep_color)
         .vertical_alignment(VerticalAlignment::Center)
         .into()
 }
 
 pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUninstallerApp>) -> View {
     let lang = app.lang();
+    let is_dark = app.is_dark_theme();
     let has_sel = !app.selected_ids.is_empty() || app.primary_selected_id.is_some();
     let sel_apps = app.effective_selected_apps(None);
     let can_modify = sel_apps.len() == 1
@@ -282,7 +288,7 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
                 true,
                 context.message(Message::StartScan),
             ),
-            toolbar_sep(),
+            toolbar_sep(is_dark),
             toolbar_btn(
                 tr_key(lang, "toolbar.sel_all"),
                 "\u{E8B3}",
@@ -301,7 +307,7 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
                 true,
                 context.message(Message::InvertSelection),
             ),
-            toolbar_sep(),
+            toolbar_sep(is_dark),
             toolbar_btn(
                 tr_key(lang, "toolbar.uninstall"),
                 "\u{E74D}",
@@ -326,7 +332,7 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
                 true,
                 context.message(Message::OpenTargetWindow),
             ),
-            toolbar_sep(),
+            toolbar_sep(is_dark),
             toolbar_btn(
                 tr_key(lang, "toolbar.properties"),
                 "\u{E946}",

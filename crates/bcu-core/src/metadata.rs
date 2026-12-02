@@ -478,6 +478,14 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
     };
 
     entries.par_iter_mut().for_each(|entry| {
+        // 0. Ensure sorted_executables is populated for non-registry sources (Store, Steam, Scoop, Choco, etc.)
+        if entry.sorted_executables.is_empty() {
+            if let Some(loc) = entry.install_location.as_deref() {
+                let trimmed = entry.display_name_trimmed();
+                entry.sorted_executables = search_sorted_executables(loc, &trimmed);
+            }
+        }
+
         // 1. Quiet command synthesis (matches BCU's quiet generators)
         if cfg.quiet_automatization {
             match entry.uninstaller_kind {
@@ -549,7 +557,11 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
         }
 
         // 4. ExecutableAttributeExtractor (FileVersionInfo)
-        let needs_vi = entry.publisher.trim().is_empty()
+        // StoreApp manifests expose Appx bundle versions (e.g. 1000.29680.1000.0), whereas BCU's
+        // StoreAppFactory leaves DisplayVersion unset so PE FileVersionInfo fills the binary version (10.0.29680.1000).
+        let is_store_app = entry.uninstaller_kind == UninstallerType::StoreApp;
+        let needs_vi = is_store_app
+            || entry.publisher.trim().is_empty()
             || entry.display_version.trim().is_empty()
             || entry.comment.is_none()
             || (entry.raw_display_name.is_none() && entry.display_name.trim().is_empty());
@@ -561,9 +573,16 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
                             entry.publisher = c;
                         }
                     }
-                    if entry.display_version.trim().is_empty() {
-                        if let Some(v) = vi.product_version.or(vi.file_version) {
-                            entry.display_version = v;
+                    if is_store_app || entry.display_version.trim().is_empty() {
+                        if let Some(raw_v) = vi.product_version.or(vi.file_version) {
+                            let clean_v = raw_v
+                                .split(" (")
+                                .next()
+                                .unwrap_or(&raw_v)
+                                .trim();
+                            if !clean_v.is_empty() {
+                                entry.display_version = clean_v.to_string();
+                            }
                         }
                     }
                     if entry.comment.is_none() {

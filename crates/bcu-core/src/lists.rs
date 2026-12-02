@@ -1584,7 +1584,17 @@ pub fn format_clipboard_template(app: &AppEntry, pattern: &str) -> String {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_default(),
         ),
-        ("{EstimatedSize}", format_kb(app.estimated_size_kb)),
+        (
+            "{EstimatedSize}",
+            if app.estimated_size_kb > 0 {
+                format_kb(app.estimated_size_kb)
+            } else {
+                String::new()
+            },
+        ),
+        ("{InstallDate}", app.install_date.clone().unwrap_or_default()),
+        ("{UninstallerKind}", format!("{:?}", app.uninstaller_kind)),
+        ("{Comment}", app.comment.clone().unwrap_or_default()),
         ("{AboutUrl}", app.about_url.clone().unwrap_or_default()),
         ("{CustomNote}", app.custom_note.clone().unwrap_or_default()),
     ];
@@ -1803,6 +1813,29 @@ mod tests {
         assert_eq!(
             SortColumn::ProductCode.group_key(&app, "es").title,
             "GUID ausente"
+        );
+    }
+
+    #[test]
+    fn test_clipboard_full_info_template() {
+        let mut app = AppEntry::default();
+        app.display_name = "Seguridad de Windows".into();
+        app.publisher = "Microsoft Corporation".into();
+        app.display_version = "10.0.29680.1000".into();
+        app.install_date = Some("2026-10-31".into());
+        app.estimated_size_kb = 27863;
+        app.uninstaller_kind = UninstallerType::StoreApp;
+        app.uninstall_string = Some("powershell.exe -NoProfile".into());
+        app.quiet_uninstall_string = app.uninstall_string.clone();
+        app.comment = Some("Microsoft.SecHealthUI_1000.29680.1000.0_x64__8wekyb3d8bbwe".into());
+
+        let formatted = format_clipboard_template(
+            &app,
+            "{DisplayName} | {Publisher} | {DisplayVersion} | {InstallDate} | {EstimatedSize} | {RegistryPath} | {UninstallerKind} | {UninstallString} | {QuietUninstallString} | {Comment}",
+        );
+        assert_eq!(
+            formatted,
+            "Seguridad de Windows | Microsoft Corporation | 10.0.29680.1000 | 2026-10-31 | 27.2 MB |  | StoreApp | powershell.exe -NoProfile | powershell.exe -NoProfile | Microsoft.SecHealthUI_1000.29680.1000.0_x64__8wekyb3d8bbwe"
         );
     }
 }

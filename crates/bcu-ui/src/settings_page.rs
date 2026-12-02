@@ -113,12 +113,12 @@ pub fn build_settings_page(
         tr_key(lang, "settings.tab.misc"),
     ];
 
-    let tab_buttons: Vec<View> = tabs
+    let tab_buttons: Vec<KeyedView> = tabs
         .iter()
         .enumerate()
         .map(|(i, label)| {
             let active = app.settings_tab == i;
-            Button::new()
+            let btn = Button::new()
                 .content(*label)
                 .style(if active {
                     ButtonStyle::Accent
@@ -126,37 +126,53 @@ pub fn build_settings_page(
                     ButtonStyle::Default
                 })
                 .padding(Thickness::xy(12.0, 6.0))
-                .on_click(context.message(Message::SettingsTabChanged(i)))
-                .into()
+                .on_click(context.message(Message::SettingsTabChanged(i)));
+            keyed(format!("settings_tab_{i}_{active}"), btn)
         })
         .collect();
 
-    let header = Grid::new()
-        .columns([GridLength::STAR, GridLength::Auto])
-        .children((
-            StackPanel::new().grid_column(0).spacing(8.0).children((
-                TextBlock::new()
-                    .text(tr_key(lang, "settings.title"))
-                    .font_size(20.0)
-                    .font_weight(FontWeight::SEMI_BOLD),
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(4.0)
-                    .children(tab_buttons),
-            )),
+    let tabs_strip = ScrollViewer::new()
+        .grid_row(1)
+        .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+        .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+        .content(
             StackPanel::new()
-                .grid_column(1)
                 .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .vertical_alignment(VerticalAlignment::Bottom)
+                .spacing(4.0)
+                .keyed_children(tab_buttons),
+        );
+
+    let header = Grid::new()
+        .rows([GridLength::Auto, GridLength::Auto])
+        .row_spacing(8.0)
+        .children((
+            Grid::new()
+                .grid_row(0)
+                .columns([GridLength::STAR, GridLength::Auto])
+                .column_spacing(12.0)
                 .children((
-                    Button::new()
-                        .content(tr_key(lang, "settings.misc.open_wizard"))
-                        .on_click(context.message(Message::OpenFirstStartWizard)),
-                    Button::new()
-                        .content(tr_key(lang, "settings.misc.reset"))
-                        .on_click(context.message(Message::UpdateSetting(SettingOp::ResetDefaults))),
+                    TextBlock::new()
+                        .grid_column(0)
+                        .text(tr_key(lang, "settings.title"))
+                        .font_size(20.0)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .text_trimming(TextTrimming::CharacterEllipsis),
+                    StackPanel::new()
+                        .grid_column(1)
+                        .orientation(Orientation::Horizontal)
+                        .spacing(6.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            Button::new()
+                                .content(tr_key(lang, "settings.misc.open_wizard"))
+                                .on_click(context.message(Message::OpenFirstStartWizard)),
+                            Button::new()
+                                .content(tr_key(lang, "settings.misc.reset"))
+                                .on_click(context.message(Message::UpdateSetting(SettingOp::ResetDefaults))),
+                        )),
                 )),
+            tabs_strip,
         ));
 
     let body: View = match app.settings_tab {
@@ -282,14 +298,14 @@ pub fn build_settings_page(
             };
 
             let bmode = s.backup_leftovers_mode;
-            let radio_btn = |label: &str, mode: YesNoAsk| -> Button {
+            let radio_btn = |label: &str, mode: YesNoAsk| -> KeyedView {
                 let active = bmode == mode;
                 let txt = if active {
                     format!("● {label}")
                 } else {
                     format!("○ {label}")
                 };
-                Button::new()
+                let btn = Button::new()
                     .content(txt)
                     .style(if active {
                         ButtonStyle::Accent
@@ -298,7 +314,8 @@ pub fn build_settings_page(
                     })
                     .on_click(context.message(Message::UpdateSetting(
                         SettingOp::BackupLeftoversMode(mode),
-                    )))
+                    )));
+                keyed(format!("bmode_{mode:?}_{active}"), btn)
             };
 
             let backup_sub = Border::new()
@@ -316,11 +333,11 @@ pub fn build_settings_page(
                         StackPanel::new()
                             .orientation(Orientation::Horizontal)
                             .spacing(8.0)
-                            .children((
+                            .keyed_children([
                                 radio_btn(tr_key(lang, "settings.backup.ask"), YesNoAsk::Ask),
                                 radio_btn(tr_key(lang, "settings.backup.never"), YesNoAsk::No),
                                 radio_btn(tr_key(lang, "settings.backup.auto"), YesNoAsk::Yes),
-                            )),
+                            ]),
                         Grid::new()
                             .columns([GridLength::STAR, GridLength::Auto])
                             .column_spacing(8.0)

@@ -299,11 +299,23 @@ pub enum Message {
     ExitAdvancedFiltering,
     OpenBculFile,
     SaveBculFile,
+    DeleteDefaultBcul,
     ToggleBculFilterEnabled(usize, bool),
     RemoveBculFilter(usize),
+    AddEmptyBculFilter,
+    AddFromBculFile,
+    SelectBculFilter(usize),
+    UpdateBculFilterName(usize, String),
+    UpdateBculFilterExclude(usize, bool),
+    AddBculCondition(usize),
+    RemoveBculCondition(usize, usize),
+    SelectBculCondition(usize),
+    ToggleBculConditionEnabled(usize, usize, bool),
+    UpdateBculCondText(usize, usize, String),
+    UpdateBculCondMethod(usize, usize, usize),
+    UpdateBculCondTarget(usize, usize, usize),
+    UpdateBculCondInvert(usize, usize, bool),
     AddSelectedToBcul { exclude: bool },
-    NewBculFilterText(String),
-    AddQuickBculFilter { exclude: bool },
 
     // View toggles
     ToggleLegend(bool),
@@ -438,7 +450,9 @@ pub struct BulkUninstallerApp {
     pub basic_filter: BasicFilterState,
     pub advanced_mode: bool,
     pub advanced_list: UninstallList,
-    pub quick_bcul_text: String,
+    pub adv_selected_filter_idx: Option<usize>,
+    pub adv_selected_cond_idx: Option<usize>,
+    pub adv_default_exists: bool,
 
     // View toggles
     pub show_legend: bool,
@@ -585,8 +599,13 @@ impl BulkUninstallerApp {
                 ..BasicFilterState::default()
             },
             advanced_mode: init_adv_mode,
+            adv_selected_filter_idx: (!init_adv_list.filters.is_empty()).then_some(0),
+            adv_selected_cond_idx: init_adv_list
+                .filters
+                .first()
+                .and_then(|f| (!f.conditions.is_empty()).then_some(0)),
+            adv_default_exists: AppSettings::default_bcul_path().is_file(),
             advanced_list: init_adv_list,
-            quick_bcul_text: String::new(),
             show_legend: settings.show_legend,
             show_toolbar: settings.show_toolbar,
             show_treemap: settings.show_treemap,
@@ -1309,6 +1328,14 @@ impl BulkUninstallerApp {
                 self.advanced_list = self.basic_filter.into_uninstall_list();
                 self.advanced_mode = true;
                 self.show_sidebar = true;
+                self.adv_selected_filter_idx =
+                    (!self.advanced_list.filters.is_empty()).then_some(0);
+                self.adv_selected_cond_idx = self
+                    .advanced_list
+                    .filters
+                    .first()
+                    .and_then(|f| (!f.conditions.is_empty()).then_some(0));
+                self.adv_default_exists = AppSettings::default_bcul_path().is_file();
                 self.recompute_filtered();
             }
             Message::ExitAdvancedFiltering => {
@@ -1325,6 +1352,13 @@ impl BulkUninstallerApp {
                             self.advanced_list = list;
                             self.advanced_mode = true;
                             self.show_sidebar = true;
+                            self.adv_selected_filter_idx =
+                                (!self.advanced_list.filters.is_empty()).then_some(0);
+                            self.adv_selected_cond_idx = self
+                                .advanced_list
+                                .filters
+                                .first()
+                                .and_then(|f| (!f.conditions.is_empty()).then_some(0));
                             self.recompute_filtered();
                             self.status_note = format!("Loaded {}", path.display());
                         }
@@ -1344,6 +1378,15 @@ impl BulkUninstallerApp {
                     }
                 }
             }
+            Message::DeleteDefaultBcul => {
+                let p = AppSettings::default_bcul_path();
+                if p.exists() && std::fs::remove_file(&p).is_ok() {
+                    self.adv_default_exists = false;
+                    self.status_note = tr_key(self.lang(), "bcul.default_deleted_msg").to_string();
+                } else {
+                    self.adv_default_exists = p.is_file();
+                }
+            }
             Message::ToggleBculFilterEnabled(idx, enabled) => {
                 if let Some(f) = self.advanced_list.filters.get_mut(idx) {
                     f.enabled = enabled;
@@ -1353,6 +1396,153 @@ impl BulkUninstallerApp {
             Message::RemoveBculFilter(idx) => {
                 if idx < self.advanced_list.filters.len() {
                     self.advanced_list.filters.remove(idx);
+                    self.adv_selected_filter_idx = if self.advanced_list.filters.is_empty() {
+                        None
+                    } else {
+                        Some(idx.min(self.advanced_list.filters.len() - 1))
+                    };
+                    self.adv_selected_cond_idx = self
+                        .adv_selected_filter_idx
+                        .and_then(|fi| self.advanced_list.filters.get(fi))
+                        .and_then(|f| (!f.conditions.is_empty()).then_some(0));
+                    self.recompute_filtered();
+                }
+            }
+            Message::AddEmptyBculFilter => {
+                let n = self.advanced_list.filters.len() + 1;
+                self.advanced_list.filters.push(Filter {
+                    name: format!("Filter {n}"),
+                    exclude: false,
+                    enabled: true,
+                    conditions: vec![FilterCondition::default()],
+                });
+                let new_idx = self.advanced_list.filters.len() - 1;
+                self.adv_selected_filter_idx = Some(new_idx);
+                self.adv_selected_cond_idx = Some(0);
+                self.recompute_filtered();
+            }
+            Message::AddFromBculFile => {
+                if let Some(path) = win32::pick_open_file(
+                    tr_key(self.lang(), "bcul.open"),
+                    &[("Uninstall Lists (*.bcul)", "*.bcul"), ("All Files", "*.*")],
+                ) {
+                    if let Ok(xml) = std::fs::read_to_string(&path) {
+                        if let Some(list) = UninstallList::from_bcul_xml(&xml) {
+                            let added = list.filters.len();
+                            self.advanced_list.filters.extend(list.filters);
+                            if self.adv_selected_filter_idx.is_none()
+                                && !self.advanced_list.filters.is_empty()
+                            {
+                                self.adv_selected_filter_idx = Some(0);
+                                self.adv_selected_cond_idx = self
+                                    .advanced_list
+                                    .filters
+                                    .first()
+                                    .and_then(|f| (!f.conditions.is_empty()).then_some(0));
+                            }
+                            self.recompute_filtered();
+                            self.status_note = format!("+{added} <- {}", path.display());
+                        }
+                    }
+                }
+            }
+            Message::SelectBculFilter(idx) => {
+                if idx < self.advanced_list.filters.len() {
+                    self.adv_selected_filter_idx = Some(idx);
+                    self.adv_selected_cond_idx = (!self.advanced_list.filters[idx]
+                        .conditions
+                        .is_empty())
+                    .then_some(0);
+                }
+            }
+            Message::UpdateBculFilterName(idx, name) => {
+                if let Some(f) = self.advanced_list.filters.get_mut(idx) {
+                    f.name = name;
+                }
+            }
+            Message::UpdateBculFilterExclude(idx, exclude) => {
+                if let Some(f) = self.advanced_list.filters.get_mut(idx) {
+                    f.exclude = exclude;
+                    self.recompute_filtered();
+                }
+            }
+            Message::AddBculCondition(fidx) => {
+                if let Some(f) = self.advanced_list.filters.get_mut(fidx) {
+                    f.conditions.push(FilterCondition::default());
+                    self.adv_selected_cond_idx = Some(f.conditions.len() - 1);
+                    self.recompute_filtered();
+                }
+            }
+            Message::RemoveBculCondition(fidx, cidx) => {
+                if let Some(f) = self.advanced_list.filters.get_mut(fidx) {
+                    if cidx < f.conditions.len() {
+                        f.conditions.remove(cidx);
+                        self.adv_selected_cond_idx = if f.conditions.is_empty() {
+                            None
+                        } else {
+                            Some(cidx.min(f.conditions.len() - 1))
+                        };
+                        self.recompute_filtered();
+                    }
+                }
+            }
+            Message::SelectBculCondition(cidx) => {
+                self.adv_selected_cond_idx = Some(cidx);
+            }
+            Message::ToggleBculConditionEnabled(fidx, cidx, enabled) => {
+                if let Some(c) = self
+                    .advanced_list
+                    .filters
+                    .get_mut(fidx)
+                    .and_then(|f| f.conditions.get_mut(cidx))
+                {
+                    c.enabled = enabled;
+                    self.recompute_filtered();
+                }
+            }
+            Message::UpdateBculCondText(fidx, cidx, text) => {
+                if let Some(c) = self
+                    .advanced_list
+                    .filters
+                    .get_mut(fidx)
+                    .and_then(|f| f.conditions.get_mut(cidx))
+                {
+                    c.filter_text = text;
+                    self.recompute_filtered();
+                }
+            }
+            Message::UpdateBculCondMethod(fidx, cidx, m_idx) => {
+                if let (Some(c), Some(&m)) = (
+                    self.advanced_list
+                        .filters
+                        .get_mut(fidx)
+                        .and_then(|f| f.conditions.get_mut(cidx)),
+                    ComparisonMethod::ALL.get(m_idx),
+                ) {
+                    c.comparison_method = m;
+                    self.recompute_filtered();
+                }
+            }
+            Message::UpdateBculCondTarget(fidx, cidx, t_idx) => {
+                if let (Some(c), Some(&t)) = (
+                    self.advanced_list
+                        .filters
+                        .get_mut(fidx)
+                        .and_then(|f| f.conditions.get_mut(cidx)),
+                    AppField::ALL_TARGETS.get(t_idx),
+                ) {
+                    c.target_property = t;
+                    self.recompute_filtered();
+                }
+            }
+            Message::UpdateBculCondInvert(fidx, cidx, invert) => {
+                if let Some(c) = self
+                    .advanced_list
+                    .filters
+                    .get_mut(fidx)
+                    .and_then(|f| f.conditions.get_mut(cidx))
+                {
+                    c.invert_results = invert;
                     self.recompute_filtered();
                 }
             }
@@ -1377,30 +1567,12 @@ impl BulkUninstallerApp {
                     });
                 }
                 self.advanced_mode = true;
-                self.recompute_filtered();
-            }
-            Message::NewBculFilterText(t) => self.quick_bcul_text = t,
-            Message::AddQuickBculFilter { exclude } => {
-                let text = self.quick_bcul_text.trim().to_string();
-                if !text.is_empty() {
-                    self.advanced_list.filters.push(Filter {
-                        name: format!(
-                            "{}: {text}",
-                            if exclude { "Exclude" } else { "Include" }
-                        ),
-                        exclude,
-                        enabled: true,
-                        conditions: vec![FilterCondition {
-                            enabled: true,
-                            invert_results: false,
-                            comparison_method: ComparisonMethod::Contains,
-                            filter_text: text,
-                            target_property: AppField::All,
-                        }],
-                    });
-                    self.quick_bcul_text.clear();
-                    self.recompute_filtered();
+                if !self.advanced_list.filters.is_empty() {
+                    let last = self.advanced_list.filters.len() - 1;
+                    self.adv_selected_filter_idx = Some(last);
+                    self.adv_selected_cond_idx = Some(0);
                 }
+                self.recompute_filtered();
             }
             Message::ToggleLegend(v) => {
                 self.show_legend = v;
@@ -1423,7 +1595,8 @@ impl BulkUninstallerApp {
                     &self.basic_filter.into_uninstall_list()
                 };
                 if std::fs::write(&p, list.to_bcul_xml()).is_ok() {
-                    self.status_note = format!("Saved {}", p.display());
+                    self.adv_default_exists = true;
+                    self.status_note = tr_key(self.lang(), "bcul.default_saved_msg").to_string();
                 }
             }
             Message::ExportSelectedJson => {
@@ -2780,7 +2953,7 @@ impl BulkUninstallerApp {
                         "copy_uninstall" => a.uninstall_string.clone().unwrap_or_default(),
                         _ => format_clipboard_template(
                             a,
-                            "{DisplayName} | {DisplayVersion} | {Publisher} | {InstallLocation} | {UninstallString}",
+                            "{DisplayName} | {Publisher} | {DisplayVersion} | {InstallDate} | {EstimatedSize} | {RegistryPath} | {UninstallerKind} | {UninstallString} | {QuietUninstallString} | {Comment}",
                         ),
                     })
                     .filter(|s| !s.is_empty())

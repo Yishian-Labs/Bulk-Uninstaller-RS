@@ -81,43 +81,38 @@ pub fn attach_active_dialog(
                 StackPanel::new().spacing(2.0).children(rows).into()
             };
 
-            let tab_bar = StackPanel::new()
-                .orientation(Orientation::Horizontal)
-                .spacing(6.0)
-                .children((
-                    Button::new()
-                        .style(if app.properties_tab == 0 {
+            let prop_tabs = [
+                tr_key(lang, "props.tab.overview"),
+                tr_key(lang, "props.tab.fileinfo"),
+                tr_key(lang, "props.tab.registry"),
+                tr_key(lang, "props.tab.cert"),
+            ];
+            let prop_tab_buttons: Vec<KeyedView> = prop_tabs
+                .iter()
+                .enumerate()
+                .map(|(i, lbl)| {
+                    let active = app.properties_tab == i;
+                    let btn = Button::new()
+                        .style(if active {
                             ButtonStyle::Accent
                         } else {
                             ButtonStyle::Subtle
                         })
-                        .content(tr_key(lang, "props.tab.overview"))
-                        .on_click(context.message(Message::PropertiesTabChanged(0))),
-                    Button::new()
-                        .style(if app.properties_tab == 1 {
-                            ButtonStyle::Accent
-                        } else {
-                            ButtonStyle::Subtle
-                        })
-                        .content(tr_key(lang, "props.tab.fileinfo"))
-                        .on_click(context.message(Message::PropertiesTabChanged(1))),
-                    Button::new()
-                        .style(if app.properties_tab == 2 {
-                            ButtonStyle::Accent
-                        } else {
-                            ButtonStyle::Subtle
-                        })
-                        .content(tr_key(lang, "props.tab.registry"))
-                        .on_click(context.message(Message::PropertiesTabChanged(2))),
-                    Button::new()
-                        .style(if app.properties_tab == 3 {
-                            ButtonStyle::Accent
-                        } else {
-                            ButtonStyle::Subtle
-                        })
-                        .content(tr_key(lang, "props.tab.cert"))
-                        .on_click(context.message(Message::PropertiesTabChanged(3))),
-                ));
+                        .padding(Thickness::xy(8.0, 5.0))
+                        .content(TextBlock::new().text(*lbl).font_size(12.5))
+                        .on_click(context.message(Message::PropertiesTabChanged(i)));
+                    keyed(format!("prop_tab_{i}_{active}"), btn)
+                })
+                .collect();
+            let tab_bar = ScrollViewer::new()
+                .horizontal_scroll_bar_visibility(ScrollBarVisibility::Auto)
+                .vertical_scroll_bar_visibility(ScrollBarVisibility::Disabled)
+                .content(
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(4.0)
+                        .keyed_children(prop_tab_buttons),
+                );
 
             let k_str = |key: &str| tr_key(lang, key).to_string();
 
@@ -334,7 +329,7 @@ pub fn attach_active_dialog(
                 .close_button_text(tr_key(lang, "common.close"))
                 .content(
                     StackPanel::new()
-                        .max_width(492.0)
+                        .horizontal_alignment(HorizontalAlignment::Stretch)
                         .spacing(8.0)
                         .children(header_children),
                 )
@@ -420,7 +415,7 @@ pub fn attach_active_dialog(
                 .content(
                     StackPanel::new().min_width(480.0).spacing(8.0).children((
                         TextBlock::new()
-                            .text("{DisplayName}, {Publisher}, {DisplayVersion}, {BundleProviderKey}, {UninstallString}, {QuietUninstallString}, {RegistryPath}, {InstallLocation}, {EstimatedSize}, {AboutUrl}, {CustomNote}")
+                            .text("{DisplayName}, {Publisher}, {DisplayVersion}, {InstallDate}, {EstimatedSize}, {RegistryPath}, {UninstallerKind}, {UninstallString}, {QuietUninstallString}, {Comment}, {BundleProviderKey}, {InstallLocation}, {AboutUrl}, {CustomNote}")
                             .font_size(12.0)
                             .text_wrapping(TextWrapping::Wrap),
                         TextBox::new()
