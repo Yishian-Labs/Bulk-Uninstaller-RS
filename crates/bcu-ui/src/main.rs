@@ -55,21 +55,26 @@ impl Component for BulkUninstallerApp {
             ThemePreference::Light => WindowTheme::Light,
             ThemePreference::Dark => WindowTheme::Dark,
         };
-        context.window_visuals(
-            WindowVisuals::new()
-                .backdrop(SystemBackdrop::Mica)
-                .theme(win_theme)
-                .client_size(1440.0, 860.0)
-                .constraints(WindowConstraints {
-                    min_width: Some(980.0),
-                    min_height: Some(640.0),
-                    max_width: None,
-                    max_height: None,
-                }),
-        );
+        let mut visuals = WindowVisuals::new()
+            .backdrop(SystemBackdrop::Mica)
+            .theme(win_theme)
+            .constraints(WindowConstraints {
+                min_width: Some(980.0),
+                min_height: Some(640.0),
+                max_width: None,
+                max_height: None,
+            });
+        if let Some(wp) = self.initial_placement {
+            visuals = visuals.initial_placement(wp);
+        } else {
+            visuals = visuals.client_size(1440.0, 860.0);
+        }
+        context.window_visuals(visuals);
         context.on_window_size(context.callback(Message::WindowResized));
+        context.on_window_placement(context.callback(Message::WindowPlacementChanged));
         context.on_color_scheme(context.callback(Message::SystemColorSchemeChanged));
 
+        let lang = self.lang();
         let page_content: View = match self.section {
             NavSection::Applications => self.view_applications_page(context),
             NavSection::Startup => build_startup_page(self, context),
@@ -88,38 +93,38 @@ impl Component for BulkUninstallerApp {
             .menu_items((
                 NavigationViewItem::new()
                     .tag(NavSection::Applications.tag())
-                    .content("Applications")
+                    .content(bcu_core::tr_key(lang, "nav.applications"))
                     .icon(Icon::font("\u{E71D}"))
                     .is_selected(self.section == NavSection::Applications),
                 NavigationViewItem::new()
                     .tag(NavSection::Startup.tag())
-                    .content("Startup Manager")
+                    .content(bcu_core::tr_key(lang, "nav.startup"))
                     .icon(Icon::font("\u{E7E8}"))
                     .is_selected(self.section == NavSection::Startup),
                 NavigationViewItem::new()
                     .tag(NavSection::Services.tag())
-                    .content("Windows Services")
+                    .content(bcu_core::tr_key(lang, "nav.services"))
                     .icon(Icon::font("\u{E90F}"))
                     .is_selected(self.section == NavSection::Services),
                 NavigationViewItem::new()
                     .tag(NavSection::ScheduledTasks.tag())
-                    .content("Scheduled Tasks")
+                    .content(bcu_core::tr_key(lang, "nav.tasks"))
                     .icon(Icon::font("\u{E823}"))
                     .is_selected(self.section == NavSection::ScheduledTasks),
                 NavigationViewItem::new()
                     .tag(NavSection::BrowserHelpers.tag())
-                    .content("Browser Extensions")
+                    .content(bcu_core::tr_key(lang, "nav.bho"))
                     .icon(Icon::font("\u{E774}"))
                     .is_selected(self.section == NavSection::BrowserHelpers),
                 NavigationViewItem::new()
                     .tag(NavSection::Leftovers.tag())
-                    .content("Leftover Cleaner")
+                    .content(bcu_core::tr_key(lang, "nav.leftovers"))
                     .icon(Icon::font("\u{EA99}"))
                     .is_selected(self.section == NavSection::Leftovers),
             ))
             .footer_menu_items((NavigationViewItem::new()
                 .tag(NavSection::Settings.tag())
-                .content("Settings")
+                .content(bcu_core::tr_key(lang, "nav.settings"))
                 .icon(Icon::font("\u{E713}"))
                 .is_selected(self.section == NavSection::Settings),))
             .on_selected_tag_changed(context.callback(|tag: Option<Rc<str>>| {
@@ -184,6 +189,7 @@ impl BulkUninstallerApp {
         main_children.push(Border::new().grid_row(center_row).content(center_view).into());
 
         if self.show_statusbar {
+            let lang = self.lang();
             let total_kb: u64 = self
                 .filtered_indices
                 .iter()
@@ -205,11 +211,15 @@ impl BulkUninstallerApp {
                         )),
                     TextBlock::new()
                         .grid_column(1)
-                        .text(format!(
-                            "{} / {} apps · {}",
-                            self.filtered_indices.len(),
-                            self.apps.len(),
-                            format_kb(total_kb)
+                        .text(bcu_core::tr_fmt(
+                            lang,
+                            "status.shown_total",
+                            &[
+                                &self.filtered_indices.len().to_string(),
+                                &self.apps.len().to_string(),
+                                &self.selected_ids.len().to_string(),
+                                &format_kb(total_kb),
+                            ],
                         ))
                         .font_weight(FontWeight::SEMI_BOLD),
                 ));

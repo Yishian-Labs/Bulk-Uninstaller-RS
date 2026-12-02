@@ -66,6 +66,38 @@ impl AppField {
         Self::IsWebBrowser,
     ];
 
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::All => "col.all_props",
+            Self::DisplayName => "col.name",
+            Self::CustomNote => "col.note",
+            Self::Publisher => "col.publisher",
+            Self::Certificate => "col.certificate",
+            Self::DisplayVersion => "col.version",
+            Self::InstallDate => "col.install_date",
+            Self::EstimatedSizeKb => "col.size",
+            Self::HasStartups => "col.startup",
+            Self::Is64Bit => "col.is64",
+            Self::UninstallString => "col.uninstall_cmd",
+            Self::AboutUrl => "col.about_url",
+            Self::InstallSource => "col.install_src",
+            Self::InstallLocation => "col.install_loc",
+            Self::UninstallerKind => "col.kind",
+            Self::SystemComponent => "col.syscomp",
+            Self::Integrity => "col.integrity",
+            Self::IsProtected => "col.protected",
+            Self::RegistryKeyName => "col.reg_key",
+            Self::BundleProviderKey => "col.guid",
+            Self::QuietUninstallString => "col.quiet_cmd",
+            Self::IsOrphaned => "col.unregistered",
+            Self::IsUpdate => "col.update",
+            Self::IsScriptTweak => "col.script_tweak",
+            Self::IsValid => "col.valid",
+            Self::IsWebBrowser => "col.web_browser",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::All => "All properties",
@@ -267,6 +299,33 @@ impl SortColumn {
         Self::Source,
     ];
 
+    pub fn header_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::Name => "col.name",
+            Self::CustomNote => "col.note",
+            Self::Publisher => "col.publisher",
+            Self::Certificate => "col.certificate",
+            Self::Version => "col.version",
+            Self::InstallDate => "col.install_date",
+            Self::Size => "col.size",
+            Self::Startup => "col.startup",
+            Self::Arch64 => "col.is64",
+            Self::UninstallCommand => "col.uninstall_cmd",
+            Self::AboutUrl => "col.about_url",
+            Self::InstallSource => "col.install_src",
+            Self::InstallLocation => "col.install_loc",
+            Self::UninstallerKind => "col.kind",
+            Self::SystemComponent => "col.syscomp",
+            Self::Integrity => "col.integrity",
+            Self::Protected => "col.protected",
+            Self::RegistryKey => "col.reg_key",
+            Self::ProductCode => "col.guid",
+            Self::QuietUninstallCommand => "col.quiet_cmd",
+            Self::Source => "settings.det.grp_sources",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn header(self) -> &'static str {
         match self {
             Self::Name => "Name",
@@ -316,6 +375,43 @@ impl SortColumn {
             Self::ProductCode => 240.0,
             Self::QuietUninstallCommand => 220.0,
             Self::Source => 95.0,
+        }
+    }
+
+    pub fn cell_text_i18n(self, app: &AppEntry, lang: &str) -> String {
+        let yn = |b: bool| {
+            crate::i18n::tr_key(lang, if b { "common.yes" } else { "common.no" }).to_string()
+        };
+        match self {
+            Self::Name => app.display_name.clone(),
+            Self::CustomNote => app.custom_note.clone().unwrap_or_default(),
+            Self::Publisher => app.publisher.clone(),
+            Self::Certificate => app.certificate.label_i18n(lang).to_string(),
+            Self::Version => app.display_version.clone(),
+            Self::InstallDate => app.install_date.clone().unwrap_or_default(),
+            Self::Size => app.format_size(),
+            Self::Startup => yn(app.has_startups),
+            Self::Arch64 => app.is_64_bit.label_i18n(lang).to_string(),
+            Self::UninstallCommand => app.uninstall_string.clone().unwrap_or_default(),
+            Self::AboutUrl => app.about_url.clone().unwrap_or_default(),
+            Self::InstallSource => app
+                .install_source
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            Self::InstallLocation => app
+                .install_location
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            Self::UninstallerKind => app.uninstaller_kind.display_name_i18n(lang).to_string(),
+            Self::SystemComponent => yn(app.system_component),
+            Self::Integrity => app.integrity().label_i18n(lang).to_string(),
+            Self::Protected => yn(app.is_protected),
+            Self::RegistryKey => app.registry_key_name.clone().unwrap_or_default(),
+            Self::ProductCode => app.bundle_provider_key.clone().unwrap_or_default(),
+            Self::QuietUninstallCommand => app.quiet_uninstall_string.clone().unwrap_or_default(),
+            Self::Source => format!("{:?}", app.discovery_source),
         }
     }
 
@@ -402,6 +498,18 @@ impl ComparisonMethod {
         Self::EndsWith,
         Self::Regex,
     ];
+
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::Equals => "cmp.equals",
+            Self::Any => "cmp.any",
+            Self::Contains => "cmp.contains",
+            Self::StartsWith => "cmp.starts_with",
+            Self::EndsWith => "cmp.ends_with",
+            Self::Regex => "cmp.regex",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
 
     pub const fn label(self) -> &'static str {
         match self {
@@ -994,6 +1102,47 @@ pub fn export_store_ps1(apps: &[&AppEntry]) -> String {
         }
     }
     out
+}
+
+/// Exports selected applications to BCUninstaller-compatible XML summary format.
+pub fn export_apps_xml(apps: &[&AppEntry]) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ArrayOfApplicationUninstallerEntry>\n");
+    for a in apps {
+        xml.push_str("  <ApplicationUninstallerEntry>\n");
+        xml.push_str(&format!("    <DisplayName>{}</DisplayName>\n", xml_escape(&a.display_name)));
+        xml.push_str(&format!("    <Publisher>{}</Publisher>\n", xml_escape(&a.publisher)));
+        xml.push_str(&format!("    <DisplayVersion>{}</DisplayVersion>\n", xml_escape(&a.display_version)));
+        if let Some(d) = a.install_date.as_deref() {
+            xml.push_str(&format!("    <InstallDate>{}</InstallDate>\n", xml_escape(d)));
+        }
+        xml.push_str(&format!("    <EstimatedSize>{}</EstimatedSize>\n", a.estimated_size_kb));
+        xml.push_str(&format!("    <Is64Bit>{:?}</Is64Bit>\n", a.is_64_bit));
+        xml.push_str(&format!("    <UninstallerKind>{:?}</UninstallerKind>\n", a.uninstaller_kind));
+        xml.push_str(&format!("    <IsRegistered>{}</IsRegistered>\n", a.is_registered));
+        xml.push_str(&format!("    <IsProtected>{}</IsProtected>\n", a.is_protected));
+        xml.push_str(&format!("    <SystemComponent>{}</SystemComponent>\n", a.system_component));
+        if let Some(p) = a.install_location.as_ref() {
+            xml.push_str(&format!("    <InstallLocation>{}</InstallLocation>\n", xml_escape(&p.to_string_lossy())));
+        }
+        if let Some(s) = a.uninstall_string.as_deref() {
+            xml.push_str(&format!("    <UninstallString>{}</UninstallString>\n", xml_escape(s)));
+        }
+        if let Some(q) = a.quiet_uninstall_string.as_deref() {
+            xml.push_str(&format!("    <QuietUninstallString>{}</QuietUninstallString>\n", xml_escape(q)));
+        }
+        if let Some(r) = a.registry_path.as_deref() {
+            xml.push_str(&format!("    <RegistryPath>{}</RegistryPath>\n", xml_escape(r)));
+        }
+        if let Some(g) = a.bundle_provider_key.as_deref() {
+            xml.push_str(&format!("    <BundleProviderKey>{}</BundleProviderKey>\n", xml_escape(g)));
+        }
+        if let Some(u) = a.about_url.as_deref() {
+            xml.push_str(&format!("    <AboutUrl>{}</AboutUrl>\n", xml_escape(u)));
+        }
+        xml.push_str("  </ApplicationUninstallerEntry>\n");
+    }
+    xml.push_str("</ArrayOfApplicationUninstallerEntry>\n");
+    xml
 }
 
 pub fn format_clipboard_template(app: &AppEntry, pattern: &str) -> String {

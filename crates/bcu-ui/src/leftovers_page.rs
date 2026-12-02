@@ -1,24 +1,26 @@
 //! Virtualized Native WinUI 3 Leftover & Junk Cleaner Page (`NavSection::Leftovers`) + shared confidence styling.
 
 use crate::state::{BulkUninstallerApp, Message};
-use bcu_core::{format_kb, ConfidenceLevel};
+use bcu_core::{format_kb, tr_fmt, tr_key, ConfidenceLevel};
 use std::rc::Rc;
 use windows_reactor::*;
 
-pub fn confidence_badge_style(level: ConfidenceLevel) -> (Color, &'static str) {
-    match level {
-        ConfidenceLevel::VeryGood => (Color::argb(75, 46, 160, 67), "Very Good"),
-        ConfidenceLevel::Good => (Color::argb(75, 31, 111, 235), "Good"),
-        ConfidenceLevel::Questionable => (Color::argb(75, 234, 179, 8), "Questionable"),
-        ConfidenceLevel::Bad => (Color::argb(75, 220, 38, 38), "Bad"),
-        ConfidenceLevel::Unknown => (Color::argb(45, 148, 163, 184), "Unknown"),
-    }
+pub fn confidence_badge_style(level: ConfidenceLevel, lang: &str) -> (Color, &'static str) {
+    let color = match level {
+        ConfidenceLevel::VeryGood => Color::argb(75, 46, 160, 67),
+        ConfidenceLevel::Good => Color::argb(75, 31, 111, 235),
+        ConfidenceLevel::Questionable => Color::argb(75, 234, 179, 8),
+        ConfidenceLevel::Bad => Color::argb(75, 220, 38, 38),
+        ConfidenceLevel::Unknown => Color::argb(45, 148, 163, 184),
+    };
+    (color, level.label_i18n(lang))
 }
 
 pub fn build_leftovers_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
+    let lang = app.lang();
     let selected_count = app.junk_nodes.iter().filter(|n| n.selected).count();
     let selected_kb: u64 = app
         .junk_nodes
@@ -35,18 +37,21 @@ pub fn build_leftovers_page(
             StackPanel::new().grid_column(0).spacing(2.0).children((
                 TextBlock::new()
                     .text(if app.junk_title_context.is_empty() {
-                        "Leftover & Junk Cleaner"
+                        tr_key(lang, "leftovers.title")
                     } else {
                         &app.junk_title_context
                     })
                     .font_size(20.0)
                     .font_weight(FontWeight::SEMI_BOLD),
                 TextBlock::new()
-                    .text(format!(
-                        "{} item(s) found  •  {} selected ({} estimated)",
-                        app.junk_nodes.len(),
-                        selected_count,
-                        format_kb(selected_kb)
+                    .text(tr_fmt(
+                        lang,
+                        "leftovers.summary",
+                        &[
+                            &app.junk_nodes.len().to_string(),
+                            &selected_count.to_string(),
+                            &format_kb(selected_kb),
+                        ],
                     ))
                     .font_size(12.0)
                     .foreground(Color::argb(190, 210, 210, 210)),
@@ -61,11 +66,15 @@ pub fn build_leftovers_page(
                         .height(18.0)
                         .is_active(app.junk_scanning),
                     Button::new()
-                        .content("Scan Program Files Orphans")
+                        .content(tr_key(lang, "leftovers.scan_orphans"))
                         .is_enabled(!app.junk_scanning)
                         .on_click(context.message(Message::ScanOrphanLeftovers)),
                     Button::new()
-                        .content(format!("Scan Selected Apps ({app_sel_count})"))
+                        .content(tr_fmt(
+                            lang,
+                            "leftovers.scan_selected",
+                            &[&app_sel_count.to_string()],
+                        ))
                         .is_enabled(!app.junk_scanning && app_sel_count > 0)
                         .on_click(context.message(Message::ScanAppsJunk { open_modal: false })),
                 )),
@@ -81,23 +90,23 @@ pub fn build_leftovers_page(
                 .spacing(6.0)
                 .children((
                     Button::new()
-                        .content("Good & VeryGood")
+                        .content(tr_key(lang, "leftovers.sel_good"))
                         .on_click(context.message(Message::SelectJunkMinConfidence(
                             ConfidenceLevel::Good,
                         ))),
                     Button::new()
-                        .content("VeryGood Only")
+                        .content(tr_key(lang, "leftovers.sel_verygood"))
                         .on_click(context.message(Message::SelectJunkMinConfidence(
                             ConfidenceLevel::VeryGood,
                         ))),
                     Button::new()
-                        .content("All")
+                        .content(tr_key(lang, "common.all"))
                         .on_click(context.message(Message::SelectAllJunk(true))),
                     Button::new()
-                        .content("None")
+                        .content(tr_key(lang, "common.none"))
                         .on_click(context.message(Message::SelectAllJunk(false))),
                     CheckBox::new()
-                        .content("Move files to Recycle Bin")
+                        .content(tr_key(lang, "leftovers.recycle"))
                         .is_checked(app.junk_move_to_trash)
                         .on_is_checked_changed(context.callback(|v: Option<bool>| {
                             Message::ToggleJunkMoveToTrash(v.unwrap_or(true))
@@ -109,11 +118,15 @@ pub fn build_leftovers_page(
                 .spacing(6.0)
                 .children((
                     Button::new()
-                        .content("Export .reg Backup...")
+                        .content(tr_key(lang, "leftovers.export_reg"))
                         .is_enabled(!app.junk_nodes.is_empty())
                         .on_click(context.message(Message::ExportJunkBackupFile)),
                     Button::new()
-                        .content(format!("Delete Selected ({selected_count})"))
+                        .content(tr_fmt(
+                            lang,
+                            "leftovers.delete_sel",
+                            &[&selected_count.to_string()],
+                        ))
                         .is_enabled(selected_count > 0 && !app.junk_scanning)
                         .on_click(context.message(Message::CleanSelectedJunk)),
                 )),
@@ -121,6 +134,22 @@ pub fn build_leftovers_page(
 
     let mut body_views: Vec<View> = Vec::new();
     if let Some(report) = app.junk_last_report.as_ref() {
+        let mut msg = tr_fmt(
+            lang,
+            "leftovers.cleanup_summary",
+            &[
+                &report.deleted_count.to_string(),
+                &format_kb(report.freed_kb),
+                &report.failed_count.to_string(),
+            ],
+        );
+        if let Some(p) = report.backup_reg_path.as_ref() {
+            msg.push_str(&tr_fmt(
+                lang,
+                "leftovers.backup_at",
+                &[&p.display().to_string()],
+            ));
+        }
         body_views.push(
             Border::new()
                 .padding(Thickness::xy(10.0, 6.0))
@@ -132,17 +161,7 @@ pub fn build_leftovers_page(
                 })
                 .content(
                     TextBlock::new()
-                        .text(format!(
-                            "Cleanup summary: removed {} item(s) ({}), {} failed{}",
-                            report.deleted_count,
-                            format_kb(report.freed_kb),
-                            report.failed_count,
-                            report
-                                .backup_reg_path
-                                .as_ref()
-                                .map(|p| format!("  •  .reg backup saved at {}", p.display()))
-                                .unwrap_or_default()
-                        ))
+                        .text(msg)
                         .text_wrapping(TextWrapping::Wrap),
                 )
                 .into(),
@@ -159,7 +178,7 @@ pub fn build_leftovers_page(
                     .children((
                         ProgressRing::new().width(20.0).height(20.0).is_active(true),
                         TextBlock::new()
-                            .text("Running 22 leftover scanners (filesystem, registry, Prefetch, MUICache, COM, firewall)...")
+                            .text(tr_key(lang, "leftovers.scanning"))
                             .vertical_alignment(VerticalAlignment::Center),
                     )),
             )
@@ -169,7 +188,7 @@ pub fn build_leftovers_page(
             .padding(Thickness::xy(16.0, 24.0))
             .content(
                 TextBlock::new()
-                    .text("No leftover scan loaded yet. Click 'Scan Program Files Orphans' to inspect unregistered folders in Program Files, or select applications on the Applications tab and click 'Scan Selected Apps'.")
+                    .text(tr_key(lang, "leftovers.empty"))
                     .foreground(Color::argb(185, 205, 205, 205))
                     .text_wrapping(TextWrapping::Wrap),
             )
@@ -191,7 +210,7 @@ pub fn build_leftovers_page(
                 move |i| {
                     let (idx, node) = &snap[i];
                     let orig_idx = *idx;
-                    let (conf_bg, conf_lbl) = confidence_badge_style(node.level());
+                    let (conf_bg, conf_lbl) = confidence_badge_style(node.level(), lang);
                     let active_inspect = inspected_idx == Some(orig_idx);
                     let row_bg = if active_inspect {
                         Color::argb(42, 31, 111, 235)
@@ -273,14 +292,18 @@ pub fn build_leftovers_page(
                                         .spacing(6.0)
                                         .vertical_alignment(VerticalAlignment::Center)
                                         .children((
-                                            Button::new().content("Inspect").on_click(move || {
-                                                let _ =
-                                                    s_ins.send(Message::InspectJunkNode(orig_idx));
-                                            }),
-                                            Button::new().content("Open").on_click(move || {
-                                                let _ = s_open
-                                                    .send(Message::OpenJunkLocation(orig_idx));
-                                            }),
+                                            Button::new()
+                                                .content(tr_key(lang, "leftovers.why"))
+                                                .on_click(move || {
+                                                    let _ = s_ins
+                                                        .send(Message::InspectJunkNode(orig_idx));
+                                                }),
+                                            Button::new()
+                                                .content(tr_key(lang, "common.open"))
+                                                .on_click(move || {
+                                                    let _ = s_open
+                                                        .send(Message::OpenJunkLocation(orig_idx));
+                                                }),
                                         )),
                                 )),
                         )
@@ -301,7 +324,7 @@ pub fn build_leftovers_page(
         .and_then(|i| app.junk_nodes.get(i))
     {
         Some(node) => {
-            let (cbg, clbl) = confidence_badge_style(node.level());
+            let (cbg, clbl) = confidence_badge_style(node.level(), lang);
             let parts: Vec<View> = node
                 .confidence
                 .parts
@@ -348,7 +371,7 @@ pub fn build_leftovers_page(
                 .spacing(8.0)
                 .children((
                     TextBlock::new()
-                        .text("Confidence Breakdown")
+                        .text(tr_key(lang, "leftovers.inspect_title"))
                         .font_size(15.0)
                         .font_weight(FontWeight::SEMI_BOLD),
                     Border::new()
@@ -357,11 +380,11 @@ pub fn build_leftovers_page(
                         .background(cbg)
                         .content(
                             TextBlock::new()
-                                .text(format!("{clbl} (Total score {:+})", node.raw_score()))
+                                .text(format!("{clbl} ({:+})", node.raw_score()))
                                 .font_weight(FontWeight::SEMI_BOLD),
                         ),
                     TextBlock::new()
-                        .text(format!("Scanner: {}", node.scanner))
+                        .text(node.scanner)
                         .font_size(12.0),
                     TextBlock::new()
                         .text(node.kind.display_target())
@@ -376,11 +399,11 @@ pub fn build_leftovers_page(
             .spacing(6.0)
             .children((
                 TextBlock::new()
-                    .text("Confidence Breakdown")
+                    .text(tr_key(lang, "leftovers.inspect_title"))
                     .font_size(15.0)
                     .font_weight(FontWeight::SEMI_BOLD),
                 TextBlock::new()
-                    .text("Click 'Inspect' on any leftover item to see every confidence heuristic (+4/-2/+20/-10) evaluated by JunkManager.")
+                    .text(tr_key(lang, "leftovers.inspect_empty"))
                     .font_size(12.0)
                     .foreground(Color::argb(180, 200, 200, 200))
                     .text_wrapping(TextWrapping::Wrap),

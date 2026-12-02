@@ -7,7 +7,7 @@
 use crate::menus::key_to_str;
 use crate::state::{BulkUninstallerApp, Message, ServiceFilter, StartupKindFilter, TaskStateFilter};
 use bcu_core::startup::{StartupEntryItem, StartupKind, StartupSortColumn};
-use bcu_core::tr;
+use bcu_core::{tr_fmt, tr_key};
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -22,10 +22,11 @@ pub fn build_startup_page(
         )
     });
 
+    let lang = app.lang();
     let chips: Vec<View> = [
-        (StartupKindFilter::All, "All Run & Folders"),
-        (StartupKindFilter::RunKeys, "Registry Run/RunOnce"),
-        (StartupKindFilter::Folders, "Startup Folders"),
+        (StartupKindFilter::All, tr_key(lang, "startup.subtab.run")),
+        (StartupKindFilter::RunKeys, tr_key(lang, "startup.kind.run")),
+        (StartupKindFilter::Folders, tr_key(lang, "startup.kind.folder")),
     ]
     .into_iter()
     .map(|(kf, lbl)| {
@@ -40,7 +41,7 @@ pub fn build_startup_page(
     render_entries_page(
         app,
         context,
-        tr(app.settings.effective_lang(), "Startup Manager", "Administrador de Inicio"),
+        tr_key(lang, "nav.startup"),
         total,
         enabled_count,
         disabled_count,
@@ -49,11 +50,11 @@ pub fn build_startup_page(
         app.startup_snapshot_rev,
         app.startups_scanning,
         &app.startup_search,
-        "Search Run/RunOnce keys, Startup folders, publishers, or commands...",
+        tr_key(lang, "startup.search.startup"),
         context.callback(|s: Rc<str>| Message::StartupSearchChanged(s.to_string())),
         chips,
-        "Enumerating Run/RunOnce registry keys & Startup folders...",
-        "No startup entries match the active filter.",
+        tr_key(lang, "startup.loading.startup"),
+        tr_key(lang, "startup.empty"),
     )
 }
 
@@ -61,14 +62,15 @@ pub fn build_services_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
+    let lang = app.lang();
     let (total, enabled_count, disabled_count, linked_count) =
         count_entries(&app.startups, |s| s.kind == StartupKind::WindowsService);
 
     let chips: Vec<View> = [
-        (ServiceFilter::All, "All Services"),
-        (ServiceFilter::Running, "Running"),
-        (ServiceFilter::Stopped, "Stopped"),
-        (ServiceFilter::Disabled, "Disabled"),
+        (ServiceFilter::All, tr_key(lang, "common.all")),
+        (ServiceFilter::Running, tr_key(lang, "startup.filter.running")),
+        (ServiceFilter::Stopped, tr_key(lang, "startup.filter.stopped")),
+        (ServiceFilter::Disabled, tr_key(lang, "startup.filter.disabled")),
     ]
     .into_iter()
     .map(|(sf, lbl)| {
@@ -83,7 +85,7 @@ pub fn build_services_page(
     render_entries_page(
         app,
         context,
-        tr(app.settings.effective_lang(), "Windows Services", "Servicios de Windows"),
+        tr_key(lang, "nav.services"),
         total,
         enabled_count,
         disabled_count,
@@ -92,11 +94,11 @@ pub fn build_services_page(
         app.service_snapshot_rev,
         app.startups_scanning,
         &app.service_search,
-        "Search Windows service names, publishers, executables, or linked apps...",
+        tr_key(lang, "startup.search.services"),
         context.callback(|s: Rc<str>| Message::ServiceSearchChanged(s.to_string())),
         chips,
-        "Enumerating Windows Services (SCM)...",
-        "No Windows services match the active filter.",
+        tr_key(lang, "startup.loading.services"),
+        tr_key(lang, "startup.empty"),
     )
 }
 
@@ -104,13 +106,14 @@ pub fn build_tasks_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
+    let lang = app.lang();
     let (total, enabled_count, disabled_count, linked_count) =
         count_entries(&app.startups, |s| s.kind == StartupKind::ScheduledTask);
 
     let chips: Vec<View> = [
-        (TaskStateFilter::All, "All Tasks"),
-        (TaskStateFilter::Enabled, "Enabled"),
-        (TaskStateFilter::Disabled, "Disabled"),
+        (TaskStateFilter::All, tr_key(lang, "common.all")),
+        (TaskStateFilter::Enabled, tr_key(lang, "startup.filter.enabled")),
+        (TaskStateFilter::Disabled, tr_key(lang, "startup.filter.disabled")),
     ]
     .into_iter()
     .map(|(tf, lbl)| {
@@ -125,7 +128,7 @@ pub fn build_tasks_page(
     render_entries_page(
         app,
         context,
-        tr(app.settings.effective_lang(), "Scheduled Tasks", "Tareas Programadas"),
+        tr_key(lang, "nav.tasks"),
         total,
         enabled_count,
         disabled_count,
@@ -134,11 +137,11 @@ pub fn build_tasks_page(
         app.task_snapshot_rev,
         app.startups_scanning || app.scheduled_tasks_scanning,
         &app.task_search,
-        "Search task names, publishers, commands, or task paths...",
+        tr_key(lang, "startup.search.tasks"),
         context.callback(|s: Rc<str>| Message::TaskSearchChanged(s.to_string())),
         chips,
-        "Enumerating Windows Scheduled Tasks...",
-        "No scheduled tasks match the active filter.",
+        tr_key(lang, "startup.loading.tasks"),
+        tr_key(lang, "startup.empty"),
     )
 }
 
@@ -146,13 +149,14 @@ pub fn build_bho_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
+    let lang = app.lang();
     let (total, enabled_count, disabled_count, linked_count) =
         count_entries(&app.startups, |s| s.kind == StartupKind::BrowserHelper);
 
     let chips: Vec<View> = [
-        (TaskStateFilter::All, "All Extensions"),
-        (TaskStateFilter::Enabled, "Enabled"),
-        (TaskStateFilter::Disabled, "Disabled"),
+        (TaskStateFilter::All, tr_key(lang, "common.all")),
+        (TaskStateFilter::Enabled, tr_key(lang, "startup.filter.enabled")),
+        (TaskStateFilter::Disabled, tr_key(lang, "startup.filter.disabled")),
     ]
     .into_iter()
     .map(|(tf, lbl)| {
@@ -167,11 +171,7 @@ pub fn build_bho_page(
     render_entries_page(
         app,
         context,
-        tr(
-            app.settings.effective_lang(),
-            "Browser Extensions (BHO)",
-            "Extensiones de Navegador",
-        ),
+        tr_key(lang, "nav.bho"),
         total,
         enabled_count,
         disabled_count,
@@ -180,11 +180,11 @@ pub fn build_bho_page(
         app.bho_snapshot_rev,
         app.startups_scanning,
         &app.bho_search,
-        "Search browser helper extensions, publishers, DLL paths, or CLSIDs...",
+        tr_key(lang, "startup.search.bho"),
         context.callback(|s: Rc<str>| Message::BhoSearchChanged(s.to_string())),
         chips,
-        "Enumerating Browser Helper Objects (BHO)...",
-        "No browser helper extensions match the active filter.",
+        tr_key(lang, "startup.loading.bho"),
+        tr_key(lang, "startup.empty"),
     )
 }
 
@@ -228,7 +228,7 @@ fn chip_button(label: &str, active: bool, on_click: Callback<()>) -> View {
 
 fn build_startup_context_menu(
     entry: &StartupEntryItem,
-    lang: bcu_core::UiLang,
+    lang: &'static str,
     sender: LocalSender<Message>,
 ) -> Menu {
     let id = entry.id.clone();
@@ -245,93 +245,61 @@ fn build_startup_context_menu(
 
     let items = vec![
         if has_exe {
-            MenuItem::item(
-                "open_exe",
-                tr(lang, "Open executable location", "Abrir ubicación del ejecutable"),
-            )
+            MenuItem::item("open_exe", tr_key(lang, "startup.ctx.open_exe"))
         } else {
-            MenuItem::disabled(
-                "open_exe",
-                tr(lang, "Open executable location", "Abrir ubicación del ejecutable"),
-            )
+            MenuItem::disabled("open_exe", tr_key(lang, "startup.ctx.open_exe"))
         },
         if has_link {
-            MenuItem::item(
-                "open_link",
-                tr(lang, "Open link / entry location", "Abrir ubicación del enlace"),
-            )
+            MenuItem::item("open_link", tr_key(lang, "startup.ctx.open_link"))
         } else {
-            MenuItem::disabled(
-                "open_link",
-                tr(lang, "Open link / entry location", "Abrir ubicación del enlace"),
-            )
+            MenuItem::disabled("open_link", tr_key(lang, "startup.ctx.open_link"))
         },
         if has_cmd {
-            MenuItem::item("run_cmd", tr(lang, "Run command", "Ejecutar comando"))
+            MenuItem::item("run_cmd", tr_key(lang, "startup.ctx.run_cmd"))
         } else {
-            MenuItem::disabled("run_cmd", tr(lang, "Run command", "Ejecutar comando"))
+            MenuItem::disabled("run_cmd", tr_key(lang, "startup.ctx.run_cmd"))
         },
         MenuItem::separator("sep1"),
-        MenuItem::item(
-            "copy",
-            tr(lang, "Copy to clipboard", "Copiar al portapapeles"),
-        ),
-        MenuItem::item(
-            "backup",
-            tr(lang, "Create backup...", "Crear copia de seguridad..."),
-        ),
+        MenuItem::item("copy", tr_key(lang, "startup.ctx.copy")),
+        MenuItem::item("backup", tr_key(lang, "startup.ctx.backup")),
         MenuItem::separator("sep2"),
         if can_move_reg {
-            MenuItem::item(
-                "move_reg",
-                tr(lang, "Move to registry...", "Mover al registro..."),
-            )
+            MenuItem::item("move_reg", tr_key(lang, "startup.ctx.move_reg"))
         } else {
-            MenuItem::disabled(
-                "move_reg",
-                tr(lang, "Move to registry...", "Mover al registro..."),
-            )
+            MenuItem::disabled("move_reg", tr_key(lang, "startup.ctx.move_reg"))
         },
         if can_all_users {
             MenuItem::item(
                 "toggle_all_users",
                 if entry.all_users {
-                    tr(
-                        lang,
-                        "✓ Run for all users",
-                        "✓ Ejecutar para todos los usuarios",
-                    )
+                    format!("✓ {}", tr_key(lang, "startup.ctx.all_users"))
                 } else {
-                    tr(
-                        lang,
-                        "Run for all users",
-                        "Ejecutar para todos los usuarios",
-                    )
+                    tr_key(lang, "startup.ctx.all_users").to_string()
                 },
             )
         } else {
-            MenuItem::disabled(
-                "toggle_all_users",
-                tr(
-                    lang,
-                    "Run for all users",
-                    "Ejecutar para todos los usuarios",
-                ),
-            )
+            MenuItem::disabled("toggle_all_users", tr_key(lang, "startup.ctx.all_users"))
         },
         MenuItem::separator("sep3"),
         MenuItem::item(
             "toggle_enabled",
             if !entry.disabled {
-                tr(lang, "✓ Enabled", "✓ Habilitado")
+                format!("✓ {}", tr_key(lang, "startup.ctx.enabled"))
             } else {
-                tr(lang, "Enabled", "Habilitado")
+                tr_key(lang, "startup.ctx.enabled").to_string()
             },
         ),
         if !entry.is_protected {
-            MenuItem::item("delete", tr(lang, "Delete", "Eliminar"))
+            MenuItem::item("delete", tr_key(lang, "startup.ctx.delete"))
         } else {
-            MenuItem::disabled("delete", tr(lang, "Delete (Protected)", "Eliminar (Protegido)"))
+            MenuItem::disabled(
+                "delete",
+                format!(
+                    "{} ({})",
+                    tr_key(lang, "startup.ctx.delete"),
+                    tr_key(lang, "common.protected")
+                ),
+            )
         },
     ];
 
@@ -389,7 +357,7 @@ fn render_entries_page(
     loading_msg: &str,
     empty_msg: &str,
 ) -> View {
-    let lang = app.settings.effective_lang();
+    let lang = app.lang();
     let shown_count = snapshot.len();
     let header = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
@@ -401,8 +369,16 @@ fn render_entries_page(
                     .font_size(20.0)
                     .font_weight(FontWeight::SEMI_BOLD),
                 TextBlock::new()
-                    .text(format!(
-                        "{shown_count} shown / {total_count} total  •  {enabled_count} enabled  •  {disabled_count} disabled  •  {linked_count} linked to installed apps"
+                    .text(tr_fmt(
+                        lang,
+                        "startup.stats",
+                        &[
+                            &shown_count.to_string(),
+                            &total_count.to_string(),
+                            &enabled_count.to_string(),
+                            &disabled_count.to_string(),
+                            &linked_count.to_string(),
+                        ],
                     ))
                     .font_size(12.0)
                     .foreground(Color::argb(190, 210, 210, 210)),
@@ -414,8 +390,8 @@ fn render_entries_page(
                 .vertical_alignment(VerticalAlignment::Center)
                 .children((
                     ToggleSwitch::new()
-                        .off_content(tr(lang, "Protected hidden", "Protegidos ocultos"))
-                        .on_content(tr(lang, "Showing protected", "Mostrando protegidos"))
+                        .off_content(tr_key(lang, "startup.show_protected"))
+                        .on_content(tr_key(lang, "startup.show_protected"))
                         .is_on(app.show_protected_startups)
                         .on_toggled(
                             context.callback(Message::ToggleShowProtectedStartups),
@@ -426,9 +402,9 @@ fn render_entries_page(
                         .is_active(is_scanning),
                     Button::new()
                         .content(if app.startups_scanning {
-                            "Scanning..."
+                            tr_key(lang, "common.scanning")
                         } else {
-                            "Refresh"
+                            tr_key(lang, "startup.btn.refresh")
                         })
                         .is_enabled(!app.startups_scanning)
                         .on_click(context.message(Message::RefreshStartups)),
@@ -469,7 +445,7 @@ fn render_entries_page(
                 .column_spacing(8.0)
                 .children((
                     sort_header_btn(
-                        tr(lang, "Name", "Nombre"),
+                        tr_key(lang, "startup.col.name"),
                         StartupSortColumn::Name,
                         app.startup_sort_col,
                         app.startup_sort_asc,
@@ -477,7 +453,7 @@ fn render_entries_page(
                     )
                     .grid_column(0),
                     sort_header_btn(
-                        tr(lang, "Enabled", "Habilitado"),
+                        tr_key(lang, "startup.ctx.enabled"),
                         StartupSortColumn::Enabled,
                         app.startup_sort_col,
                         app.startup_sort_asc,
@@ -485,7 +461,7 @@ fn render_entries_page(
                     )
                     .grid_column(1),
                     sort_header_btn(
-                        tr(lang, "Publisher", "Editor"),
+                        tr_key(lang, "startup.col.publisher"),
                         StartupSortColumn::Publisher,
                         app.startup_sort_col,
                         app.startup_sort_asc,
@@ -493,7 +469,7 @@ fn render_entries_page(
                     )
                     .grid_column(2),
                     sort_header_btn(
-                        tr(lang, "Location / Command", "Ubicación / Comando"),
+                        tr_key(lang, "startup.col.command"),
                         StartupSortColumn::Location,
                         app.startup_sort_col,
                         app.startup_sort_asc,
@@ -502,7 +478,7 @@ fn render_entries_page(
                     .grid_column(3),
                     TextBlock::new()
                         .grid_column(4)
-                        .text(tr(lang, "Actions", "Acciones"))
+                        .text(tr_key(lang, "startup.col.status"))
                         .font_size(12.0)
                         .font_weight(FontWeight::SEMI_BOLD)
                         .horizontal_alignment(HorizontalAlignment::Right)
@@ -542,8 +518,12 @@ fn render_entries_page(
         let sender = context.sender();
         let selected_id = app.startup_selected_id.clone();
 
+        let lang_hash = lang
+            .bytes()
+            .fold(0u64, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u64));
+
         let virtual_rows = VirtualSource::new(
-            snapshot_rev ^ ((lang as u64) << 60),
+            snapshot_rev ^ (lang_hash << 48),
             shown_count,
             {
                 let snap = Rc::clone(&snapshot);
@@ -571,15 +551,19 @@ fn render_entries_page(
                                 .padding(Thickness::xy(5.0, 1.0))
                                 .corner_radius(CornerRadius::uniform(4.0))
                                 .background(Color::argb(45, 139, 92, 246))
-                                .content(TextBlock::new().text("All Users").font_size(10.5))
+                                .content(
+                                    TextBlock::new()
+                                        .text(tr_key(lang, "startup.ctx.all_users"))
+                                        .font_size(10.5),
+                                )
                                 .into(),
                         );
                     }
                     if entry.kind == StartupKind::WindowsService {
                         let (svc_bg, svc_txt) = if entry.service_running {
-                            (Color::argb(70, 46, 160, 67), "Running")
+                            (Color::argb(70, 46, 160, 67), tr_key(lang, "startup.status.running"))
                         } else {
-                            (Color::argb(45, 148, 163, 184), "Stopped")
+                            (Color::argb(45, 148, 163, 184), tr_key(lang, "startup.status.stopped"))
                         };
                         pills.push(
                             Border::new()
@@ -596,7 +580,11 @@ fn render_entries_page(
                                 .padding(Thickness::xy(5.0, 1.0))
                                 .corner_radius(CornerRadius::uniform(4.0))
                                 .background(Color::argb(70, 234, 179, 8))
-                                .content(TextBlock::new().text("Protected").font_size(10.5))
+                                .content(
+                                    TextBlock::new()
+                                        .text(tr_key(lang, "common.protected"))
+                                        .font_size(10.5),
+                                )
                                 .into(),
                         );
                     }
@@ -608,7 +596,7 @@ fn render_entries_page(
                                 .background(Color::argb(65, 46, 160, 67))
                                 .content(
                                     TextBlock::new()
-                                        .text(format!("App: {parent_name}"))
+                                        .text(parent_name)
                                         .font_size(10.5),
                                 )
                                 .into(),
@@ -621,7 +609,14 @@ fn render_entries_page(
                         let s_tog = sender.clone();
                         buttons.push(
                             Button::new()
-                                .content(if entry.disabled { "Enable" } else { "Disable" })
+                                .content(tr_key(
+                                    lang,
+                                    if entry.disabled {
+                                        "startup.ctx.enable"
+                                    } else {
+                                        "startup.ctx.disable"
+                                    },
+                                ))
                                 .on_click(move || {
                                     let _ = s_tog.send(Message::ToggleStartupEnabled(id_tog.clone()));
                                 })
@@ -635,7 +630,14 @@ fn render_entries_page(
                             let s_svc = sender.clone();
                             buttons.push(
                                 Button::new()
-                                    .content(if entry.service_running { "Stop" } else { "Start" })
+                                    .content(tr_key(
+                                        lang,
+                                        if entry.service_running {
+                                            "startup.btn.stop"
+                                        } else {
+                                            "startup.btn.start"
+                                        },
+                                    ))
                                     .on_click(move || {
                                         let _ = s_svc.send(Message::ToggleServiceRunning {
                                             service_name: sn.clone(),
@@ -651,7 +653,7 @@ fn render_entries_page(
                         let s_loc = sender.clone();
                         buttons.push(
                             Button::new()
-                                .content("Locate")
+                                .content(tr_key(lang, "common.open"))
                                 .on_click(move || {
                                     let _ = s_loc.send(Message::OpenStartupLoc(id_loc.clone()));
                                 })
@@ -663,7 +665,7 @@ fn render_entries_page(
                         let s_del = sender.clone();
                         buttons.push(
                             Button::new()
-                                .content("Delete")
+                                .content(tr_key(lang, "startup.ctx.delete"))
                                 .on_click(move || {
                                     let _ = s_del.send(Message::DeleteStartupEntry(id_del.clone()));
                                 })
@@ -683,7 +685,14 @@ fn render_entries_page(
                         })
                         .content(
                             TextBlock::new()
-                                .text(if entry.disabled { "Disabled" } else { "Enabled" })
+                                .text(tr_key(
+                                    lang,
+                                    if entry.disabled {
+                                        "common.disabled"
+                                    } else {
+                                        "common.enabled"
+                                    },
+                                ))
                                 .font_size(11.5),
                         );
 

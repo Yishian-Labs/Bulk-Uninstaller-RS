@@ -276,6 +276,14 @@ pub fn discover_installed_apps_progressive(
         }
     }
 
+    let info_cache = if cfg.cache_app_info {
+        let cache = crate::cache::AppInfoCache::load(&crate::cache::AppInfoCache::default_path());
+        cache.apply_to(&mut registry_entries);
+        Some(cache)
+    } else {
+        None
+    };
+
     // Link fast startup entries now so Stage 1 emits ready-to-render apps + startups!
     let mut startups = crate::startup::discover_fast_startups();
     crate::startup::assign_startup_entries(&mut registry_entries, &mut startups);
@@ -290,10 +298,18 @@ pub fn discover_installed_apps_progressive(
     let portable = directory::discover_portable_apps(&registry_entries, cfg);
     if !portable.is_empty() {
         merge_results(&mut registry_entries, portable);
+        if let Some(cache) = info_cache.as_ref() {
+            cache.apply_to(&mut registry_entries);
+        }
     }
 
     // Final parallel metadata enrichment (PE arch, FileVersionInfo, Quiet args, Size, Icons, Certs)
     enrich_final(&mut registry_entries, cfg);
+
+    if let Some(mut cache) = info_cache {
+        cache.update_from(&registry_entries);
+        cache.save(&crate::cache::AppInfoCache::default_path());
+    }
 
     // Refresh startup links if portable scan added new apps
     crate::startup::assign_startup_entries(&mut registry_entries, &mut startups);

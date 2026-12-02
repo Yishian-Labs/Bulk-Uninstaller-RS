@@ -2,12 +2,12 @@
 
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
-    discover_installed_apps_progressive, export_batch_script, export_store_ps1,
-    format_clipboard_template, format_kb, sort_app_indices, system_prefers_dark_mode, win32,
-    AppEntry, AppField, AppSettings, BasicFilterState, CertificateCache, ComparisonMethod,
-    ConfidenceLevel, DiscoveryConfig, DoubleClickAction, Filter, FilterCondition, FilterPreset,
-    RowCategoryColor, SortColumn, ThemePreference, TreemapRect, UninstallList, UninstallerType,
-    YesNoAsk,
+    discover_installed_apps_progressive, export_apps_xml, export_batch_script, export_store_ps1,
+    format_clipboard_template, format_kb, sort_app_indices, system_prefers_dark_mode, tr_key,
+    win32, AppEntry, AppField, AppSettings, BasicFilterState, ComparisonMethod, ConfidenceLevel,
+    DiscoveryConfig, DoubleClickAction, Filter, FilterCondition, FilterPreset, RowCategoryColor,
+    SavedWindowPlacement, SortColumn, ThemePreference, TreemapRect, UninstallList,
+    UninstallerType, YesNoAsk,
 };
 use bcu_core::junk::{
     delete_junk_nodes, export_junk_reg_backup, JunkCleanupReport, JunkManager, JunkNode,
@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_reactor::{
     Color, ColorScheme, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
-    ScrollViewMetrics, WindowSize,
+    ScrollViewMetrics, WindowPlacement, WindowSize,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,15 +77,30 @@ impl NavSection {
 #[derive(Clone, PartialEq, Eq)]
 pub enum ActiveDialog {
     None,
-    Properties(String),
+    Properties {
+        ids: Vec<String>,
+        active_idx: usize,
+        reg_values: Vec<(String, String)>,
+    },
     EditNote,
     ClipboardTemplate,
+    RenameKey {
+        app_id: String,
+        reg_path: String,
+        draft: String,
+    },
     About,
     TargetWindow,
     UninstallWizard,
     UninstallProgress,
     JunkReview,
     FirstStart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableRowEntry {
+    GroupHeader(String),
+    App(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -159,7 +174,6 @@ pub enum SettingOp {
     FoldersRemovable(bool),
     CustomProgramDirs(String),
     ComputeSizes(bool),
-    ExtractIcons(bool),
     CacheCerts(bool),
     CacheAppInfo(bool),
     QuietAutomatization(bool),
@@ -178,14 +192,20 @@ pub enum SettingOp {
     ExternalEnable(bool),
     ExternalPreCommands(String),
     ExternalPostCommands(String),
-    AutoJunkScan(bool),
     RemoveJunkMode(YesNoAsk),
     ShowAllBadJunk(bool),
-    JunkMinConf(ConfidenceLevel),
     BackupLeftoversMode(YesNoAsk),
+    BrowseBackupDir,
+    AddProgramFolder,
     CreateRegBackups(bool),
+    FeedbackNagNeverShow(bool),
+    DpiAware(bool),
+    ShowTweaks(bool),
+    AdvancedMode(bool),
+    SendStatistics(bool),
     LocalRatings(bool),
-    ClearCertCache,
+    CheckForUpdates(bool),
+    ClearAllCaches,
     ResetDefaults,
 }
 
@@ -235,9 +255,12 @@ pub enum Message {
     PollScanProgress,
     ScanCompleted(Vec<AppEntry>, Vec<StartupEntryItem>),
     WindowResized(WindowSize),
+    WindowPlacementChanged(WindowPlacement),
+    SavePlacementDebounced,
 
     // Selection & sorting
     SelectApp { id: String, toggle: bool },
+    RowDoubleTapped(String),
     SelectFromTreemap { id: String, toggle: bool },
     HorizontalScrollWheel(i16),
     SelectAll,
@@ -281,15 +304,22 @@ pub enum Message {
     ToggleLogTreemap(bool),
 
     // Export / Clipboard / OS actions
+    SaveDefaultBcul,
     ExportSelectedJson,
+    ExportSelectedXml,
     ExportSelectedBatch,
     ExportStorePs1,
     OpenProperties(Option<String>),
+    PropertiesSwitchApp(usize),
     PropertiesTabChanged(usize),
+    ExportPropertiesTxt,
     OpenAppRegedit(String),
     OpenEditNote,
     NoteDraftChanged(String),
     SaveNote,
+    OpenRenameKey(Option<String>),
+    RenameDraftChanged(String),
+    ConfirmRenameKey,
     OpenClipboardTemplate,
     ClipboardTemplateDraftChanged(String),
     CopyWithTemplate,
@@ -388,6 +418,7 @@ pub struct BulkUninstallerApp {
     pub icon_cache: HashMap<String, EncodedImage>,
     pub filtered_indices: Vec<usize>,
     pub filtered_apps_snapshot: Rc<Vec<AppEntry>>,
+    pub table_rows_snapshot: Rc<Vec<TableRowEntry>>,
     pub filter_revision: u64,
     pub list_revision: u64,
     pub is_scanning: bool,
@@ -475,6 +506,8 @@ pub struct BulkUninstallerApp {
     pub system_is_dark: bool,
 
     pub status_note: String,
+    pub initial_placement: Option<WindowPlacement>,
+    pub placement_save_timer: Option<ComponentTimer>,
     pub window_size: WindowSize,
     pub table_scroll_ref: ElementRef<ScrollView>,
     pub table_hdr_h_scroll_ref: ElementRef<ScrollView>,
@@ -490,6 +523,25 @@ pub struct BulkUninstallerApp {
 impl BulkUninstallerApp {
     pub fn new(apps_init: bool) -> Self {
         let (settings, settings_existed) = AppSettings::load_or_default();
+        let initial_placement = settings.window_placement.map(|wp| WindowPlacement {
+            x: wp.x,
+            y: wp.y,
+            width: wp.width.max(760),
+            height: wp.height.max(520),
+            maximized: wp.maximized,
+        });
+        let init_lang = settings.effective_lang_code();
+        let mut init_adv_list = UninstallList::default();
+        let mut init_adv_mode = settings.advanced_mode;
+        if settings.auto_load_default_list {
+            let def_bcul = AppSettings::default_bcul_path();
+            if let Ok(raw) = std::fs::read_to_string(&def_bcul) {
+                if let Some(list) = UninstallList::from_bcul_xml(&raw) {
+                    init_adv_list = list;
+                    init_adv_mode = true;
+                }
+            }
+        }
         let table_scroll_ref = ElementRef::<ScrollView>::new();
         let table_hdr_h_scroll_ref = ElementRef::<ScrollView>::new();
         let table_scroll_metrics = Rc::new(Cell::new(ScrollViewMetrics::default()));
@@ -509,6 +561,7 @@ impl BulkUninstallerApp {
             icon_cache: HashMap::new(),
             filtered_indices: Vec::new(),
             filtered_apps_snapshot: Rc::new(Vec::new()),
+            table_rows_snapshot: Rc::new(Vec::new()),
             filter_revision: 1,
             list_revision: 1,
             is_scanning: apps_init,
@@ -520,10 +573,11 @@ impl BulkUninstallerApp {
                 show_win_features: settings.discovery.scan_win_features,
                 show_updates: settings.discovery.scan_win_updates,
                 show_winget: settings.discovery.scan_winget,
+                show_tweaks: settings.show_tweaks,
                 ..BasicFilterState::default()
             },
-            advanced_mode: settings.advanced_mode,
-            advanced_list: UninstallList::default(),
+            advanced_mode: init_adv_mode,
+            advanced_list: init_adv_list,
             quick_bcul_text: String::new(),
             show_legend: settings.show_legend,
             show_toolbar: settings.show_toolbar,
@@ -591,10 +645,12 @@ impl BulkUninstallerApp {
             settings_tab: 0,
             first_start_step: 0,
             system_is_dark: system_prefers_dark_mode(),
-            status_note: "Scanning Windows applications...".to_string(),
+            status_note: tr_key(init_lang, "common.scanning").to_string(),
+            initial_placement,
+            placement_save_timer: None,
             window_size: WindowSize {
-                width: 1440.0,
-                height: 860.0,
+                width: initial_placement.map(|p| p.width as f64).unwrap_or(1440.0),
+                height: initial_placement.map(|p| p.height as f64).unwrap_or(860.0),
             },
             table_scroll_ref,
             table_hdr_h_scroll_ref,
@@ -632,11 +688,10 @@ impl BulkUninstallerApp {
     }
 
     pub fn scroll_to_app_in_table(&self, id: &str) {
-        if let Some(row_pos) = self
-            .filtered_indices
-            .iter()
-            .position(|&idx| self.apps[idx].id == id)
-        {
+        if let Some(row_pos) = self.table_rows_snapshot.iter().position(|r| match r {
+            TableRowEntry::App(app_idx) => self.filtered_apps_snapshot[*app_idx].id == id,
+            TableRowEntry::GroupHeader(_) => false,
+        }) {
             let metrics = self.table_scroll_metrics.get();
             let row_h = 32.0_f64;
             let vp_h = if metrics.viewport_height > 40.0 {
@@ -658,6 +713,7 @@ impl BulkUninstallerApp {
     pub fn build_discovery_config(&self) -> DiscoveryConfig {
         let mut cfg = self.settings.discovery.clone();
         cfg.test_certificates = self.test_certificates;
+        cfg.cache_app_info = self.settings.cache_app_info;
         cfg.scan_win_features = self.basic_filter.show_win_features;
         cfg.scan_win_updates = self.basic_filter.show_updates;
         cfg.scan_winget = self.basic_filter.show_winget;
@@ -722,16 +778,15 @@ impl BulkUninstallerApp {
             self.startups_loaded = true;
             self.recompute_startup_snapshots();
         }
+        let lang = self.lang();
         self.status_note = if is_final {
             format!(
-                "Loaded {total} applications ({} shown)",
+                "{} ({total} / {})",
+                tr_key(lang, "common.ready"),
                 self.filtered_indices.len()
             )
         } else {
-            format!(
-                "Loaded {total} applications ({} shown) — enriching icons & certificates...",
-                self.filtered_indices.len()
-            )
+            format!("{} ({total})", tr_key(lang, "status.scanning_stage1"))
         };
     }
 
@@ -832,9 +887,94 @@ impl BulkUninstallerApp {
                 e
             })
             .collect();
+
+        let mut rows = Vec::with_capacity(snap.len() + 32);
+        if self.settings.use_groups && self.sort_col == SortColumn::Name && !snap.is_empty() {
+            let mut last_hdr: Option<String> = None;
+            for (i, app) in snap.iter().enumerate() {
+                let ch = app
+                    .display_name
+                    .trim_start()
+                    .chars()
+                    .next()
+                    .unwrap_or('#');
+                let hdr = if ch.is_ascii_alphabetic() {
+                    ch.to_ascii_uppercase().to_string()
+                } else {
+                    "#".to_string()
+                };
+                if last_hdr.as_deref() != Some(hdr.as_str()) {
+                    rows.push(TableRowEntry::GroupHeader(hdr.clone()));
+                    last_hdr = Some(hdr);
+                }
+                rows.push(TableRowEntry::App(i));
+            }
+        } else if self.settings.use_groups && self.sort_col == SortColumn::Publisher && !snap.is_empty() {
+            let mut last_pub: Option<String> = None;
+            for (i, app) in snap.iter().enumerate() {
+                let p = if app.publisher.trim().is_empty() {
+                    "—".to_string()
+                } else {
+                    app.publisher.clone()
+                };
+                if last_pub.as_deref() != Some(p.as_str()) {
+                    rows.push(TableRowEntry::GroupHeader(p.clone()));
+                    last_pub = Some(p);
+                }
+                rows.push(TableRowEntry::App(i));
+            }
+        } else {
+            for i in 0..snap.len() {
+                rows.push(TableRowEntry::App(i));
+            }
+        }
+
         self.filtered_apps_snapshot = Rc::new(snap);
+        self.table_rows_snapshot = Rc::new(rows);
         self.filter_revision = self.filter_revision.wrapping_add(1);
         self.list_revision = self.list_revision.wrapping_add(1);
+    }
+
+    pub fn lang(&self) -> &'static str {
+        self.settings.effective_lang_code()
+    }
+
+    pub fn load_reg_values_for_app(app: &AppEntry) -> Vec<(String, String)> {
+        let Some(raw_path) = app.registry_path.as_deref() else {
+            return Vec::new();
+        };
+        let normalized = raw_path.trim().trim_end_matches('\\');
+        let (hive, subkey) = if let Some(s) = normalized
+            .strip_prefix("HKEY_LOCAL_MACHINE\\")
+            .or_else(|| normalized.strip_prefix("HKLM\\"))
+        {
+            (win32::RegHive::LocalMachine, s)
+        } else if let Some(s) = normalized
+            .strip_prefix("HKEY_CURRENT_USER\\")
+            .or_else(|| normalized.strip_prefix("HKCU\\"))
+        {
+            (win32::RegHive::CurrentUser, s)
+        } else {
+            return Vec::new();
+        };
+        let Some(map) = win32::read_reg_values_map(hive, subkey, win32::RegView::Default) else {
+            return Vec::new();
+        };
+        let mut pairs: Vec<(String, String)> = map
+            .into_values()
+            .map(|(k, v)| {
+                let disp_k = if k.is_empty() { "(Default)".to_string() } else { k };
+                let disp_v = match v {
+                    win32::RegValue::String(s) => s,
+                    win32::RegValue::Dword(d) => format!("{d} (0x{d:08X})"),
+                    win32::RegValue::Binary(b) => format!("[{} bytes]", b.len()),
+                    win32::RegValue::Other => "<binary/other>".to_string(),
+                };
+                (disp_k, disp_v)
+            })
+            .collect();
+        pairs.sort_by(|a, b| a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase()));
+        pairs
     }
 
     pub fn selected_apps(&self) -> Vec<&AppEntry> {
@@ -905,7 +1045,7 @@ impl BulkUninstallerApp {
             }
             Message::StartScan => {
                 self.is_scanning = true;
-                self.status_note = "Refreshing application inventory...".to_string();
+                self.status_note = tr_key(self.lang(), "common.scanning").to_string();
                 self.trigger_scan(context);
             }
             Message::PollScanProgress => {
@@ -938,8 +1078,50 @@ impl BulkUninstallerApp {
                     self.window_size = size;
                 }
             }
+            Message::WindowPlacementChanged(wp) => {
+                let next = SavedWindowPlacement {
+                    x: wp.x,
+                    y: wp.y,
+                    width: wp.width.max(760),
+                    height: wp.height.max(520),
+                    maximized: wp.maximized,
+                };
+                if self.settings.window_placement != Some(next) {
+                    self.settings.window_placement = Some(next);
+                    self.placement_save_timer = Some(context.set_timeout(
+                        Duration::from_millis(800),
+                        Message::SavePlacementDebounced,
+                    ));
+                }
+            }
+            Message::SavePlacementDebounced => {
+                self.placement_save_timer = None;
+                let _ = self.settings.save();
+            }
             Message::SelectApp { id, toggle } => {
                 self.apply_app_selection(&id, toggle);
+            }
+            Message::RowDoubleTapped(id) => {
+                self.apply_app_selection(&id, false);
+                match self.settings.double_click_action {
+                    DoubleClickAction::Nothing => {}
+                    DoubleClickAction::OpenProperties => {
+                        self.handle_message(Message::OpenProperties(Some(id)), context);
+                    }
+                    DoubleClickAction::Uninstall => {
+                        if let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() {
+                            self.open_wizard_for_apps(vec![app], false, false);
+                        }
+                    }
+                    DoubleClickAction::QuietUninstall => {
+                        if let Some(app) = self.apps.iter().find(|a| a.id == id).cloned() {
+                            self.open_wizard_for_apps(vec![app], true, false);
+                        }
+                    }
+                    DoubleClickAction::Modify => {
+                        self.execute_action(Some(id), "modify", context);
+                    }
+                }
             }
             Message::SelectFromTreemap { id, toggle } => {
                 self.apply_app_selection(&id, toggle);
@@ -1217,22 +1399,56 @@ impl BulkUninstallerApp {
                 self.settings.treemap_log_scale = v;
                 let _ = self.settings.save();
             }
+            Message::SaveDefaultBcul => {
+                let p = AppSettings::default_bcul_path();
+                if let Some(parent) = p.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let list = if self.advanced_mode {
+                    &self.advanced_list
+                } else {
+                    &self.basic_filter.into_uninstall_list()
+                };
+                if std::fs::write(&p, list.to_bcul_xml()).is_ok() {
+                    self.status_note = format!("Saved {}", p.display());
+                }
+            }
             Message::ExportSelectedJson => {
                 let sel = self.effective_selected_apps(None);
                 if sel.is_empty() {
-                    self.status_note = "Select at least one application to export".to_string();
+                    self.status_note = tr_key(self.lang(), "menu.file.export_selected").to_string();
                     return;
                 }
                 if let Some(path) = win32::pick_save_file(
-                    "Export Selected Applications (JSON)",
+                    tr_key(self.lang(), "menu.file.export_selected"),
                     "json",
                     "applications.json",
                     &[("JSON Files (*.json)", "*.json")],
                 ) {
                     if let Ok(json) = serde_json::to_string_pretty(&sel) {
                         if std::fs::write(&path, json).is_ok() {
-                            self.status_note = format!("Exported {} apps to {}", sel.len(), path.display());
+                            self.status_note = format!("{} -> {}", sel.len(), path.display());
                         }
+                    }
+                }
+            }
+            Message::ExportSelectedXml => {
+                let mut sel = self.effective_selected_apps(None);
+                if sel.is_empty() {
+                    sel = self.filtered_indices.iter().map(|&i| &self.apps[i]).collect();
+                }
+                if sel.is_empty() {
+                    return;
+                }
+                if let Some(path) = win32::pick_save_file(
+                    tr_key(self.lang(), "menu.file.export_xml"),
+                    "xml",
+                    "applications.xml",
+                    &[("XML Files (*.xml)", "*.xml")],
+                ) {
+                    let xml = export_apps_xml(&sel);
+                    if std::fs::write(&path, xml).is_ok() {
+                        self.status_note = format!("{} -> {}", sel.len(), path.display());
                     }
                 }
             }
@@ -1277,16 +1493,141 @@ impl BulkUninstallerApp {
                 }
             }
             Message::OpenProperties(id_opt) => {
-                if let Some(id) = id_opt.or_else(|| self.primary_selected_id.clone()) {
+                let mut ids: Vec<String> = self
+                    .effective_selected_apps(id_opt.as_deref())
+                    .into_iter()
+                    .map(|a| a.id.clone())
+                    .collect();
+                if ids.is_empty() {
+                    if let Some(id) = id_opt.or_else(|| self.primary_selected_id.clone()) {
+                        ids.push(id);
+                    }
+                }
+                if let Some(first_id) = ids.first() {
+                    let reg_values = self
+                        .apps
+                        .iter()
+                        .find(|a| &a.id == first_id)
+                        .map(Self::load_reg_values_for_app)
+                        .unwrap_or_default();
                     self.properties_tab = 0;
-                    self.dialog = ActiveDialog::Properties(id);
+                    self.dialog = ActiveDialog::Properties {
+                        ids,
+                        active_idx: 0,
+                        reg_values,
+                    };
+                }
+            }
+            Message::PropertiesSwitchApp(idx) => {
+                let target_id = if let ActiveDialog::Properties { ids, active_idx, .. } = &mut self.dialog {
+                    if idx < ids.len() {
+                        *active_idx = idx;
+                        Some(ids[idx].clone())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(id) = target_id {
+                    let regs = self
+                        .apps
+                        .iter()
+                        .find(|a| a.id == id)
+                        .map(Self::load_reg_values_for_app)
+                        .unwrap_or_default();
+                    if let ActiveDialog::Properties { reg_values, .. } = &mut self.dialog {
+                        *reg_values = regs;
+                    }
                 }
             }
             Message::PropertiesTabChanged(tab) => {
                 self.properties_tab = tab;
             }
+            Message::ExportPropertiesTxt => {
+                if let ActiveDialog::Properties { ids, active_idx, reg_values } = &self.dialog {
+                    if let Some(entry) = ids.get(*active_idx).and_then(|id| self.apps.iter().find(|a| &a.id == id)) {
+                        let lang = self.lang();
+                        let safe = entry.display_name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], "_");
+                        if let Some(path) = win32::pick_save_file(
+                            tr_key(lang, "props.save_file"),
+                            "txt",
+                            &format!("{safe}_properties.txt"),
+                            &[("Text Files (*.txt)", "*.txt")],
+                        ) {
+                            let mut txt = format!(
+                                "{}\r\nPublisher: {}\r\nVersion: {}\r\nInstall Date: {}\r\nSize: {}\r\nArchitecture: {}\r\nUninstaller Kind: {}\r\nInstall Location: {}\r\nUninstall String: {}\r\nQuiet Uninstall String: {}\r\nRegistry Path: {}\r\nProduct Code: {}\r\nCertificate: {}\r\n",
+                                entry.display_name,
+                                entry.publisher,
+                                entry.display_version,
+                                entry.install_date.as_deref().unwrap_or("—"),
+                                entry.format_size(),
+                                entry.is_64_bit.label_i18n(lang),
+                                entry.uninstaller_kind.display_name_i18n(lang),
+                                entry.install_location.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| "—".into()),
+                                entry.uninstall_string.as_deref().unwrap_or("—"),
+                                entry.quiet_uninstall_string.as_deref().unwrap_or("—"),
+                                entry.registry_path.as_deref().unwrap_or("—"),
+                                entry.bundle_provider_key.as_deref().unwrap_or("—"),
+                                entry.certificate.label_i18n(lang),
+                            );
+                            if !reg_values.is_empty() {
+                                txt.push_str("\r\n--- Registry Values ---\r\n");
+                                for (k, v) in reg_values {
+                                    txt.push_str(&format!("{k}\t{v}\r\n"));
+                                }
+                            }
+                            if std::fs::write(&path, txt).is_ok() {
+                                self.status_note = format!("Saved {}", path.display());
+                            }
+                        }
+                    }
+                }
+            }
             Message::OpenAppRegedit(reg) => {
                 win32::open_in_regedit(&reg);
+            }
+            Message::OpenRenameKey(id_opt) => {
+                if let Some(app) = self.effective_selected_apps(id_opt.as_deref()).first() {
+                    if let Some(reg) = app.registry_path.clone() {
+                        let leaf = reg.rsplit('\\').next().unwrap_or("").to_string();
+                        self.dialog = ActiveDialog::RenameKey {
+                            app_id: app.id.clone(),
+                            reg_path: reg,
+                            draft: leaf,
+                        };
+                    } else {
+                        self.status_note = tr_key(self.lang(), "props.err.no_reg").to_string();
+                    }
+                }
+            }
+            Message::RenameDraftChanged(s) => {
+                if let ActiveDialog::RenameKey { draft, .. } = &mut self.dialog {
+                    *draft = s;
+                }
+            }
+            Message::ConfirmRenameKey => {
+                let req = if let ActiveDialog::RenameKey { app_id, reg_path, draft } = &self.dialog {
+                    Some((app_id.clone(), reg_path.clone(), draft.clone()))
+                } else {
+                    None
+                };
+                if let Some((app_id, reg_path, new_leaf)) = req {
+                    match win32::rename_registry_key_full(&reg_path, &new_leaf) {
+                        Ok(new_full) => {
+                            if let Some(app) = self.apps.iter_mut().find(|a| a.id == app_id) {
+                                app.registry_path = Some(new_full.clone());
+                                app.registry_key_name = Some(new_leaf.trim().to_string());
+                            }
+                            self.recompute_filtered();
+                            self.status_note = format!("Renamed registry key -> {new_full}");
+                        }
+                        Err(e) => {
+                            self.status_note = format!("Rename failed: {e}");
+                        }
+                    }
+                    self.dialog = ActiveDialog::None;
+                }
             }
             Message::OpenEditNote => {
                 let sel = self.effective_selected_apps(None);
@@ -2036,7 +2377,13 @@ impl BulkUninstallerApp {
 
     fn apply_setting_op(&mut self, op: SettingOp) {
         match op {
-            SettingOp::SetLanguageCode(code) => self.settings.language_code = code,
+            SettingOp::SetLanguageCode(code) => {
+                self.settings.language_code = code;
+                self.recompute_filtered();
+                self.recompute_startup_snapshots();
+                self.recompute_junk_snapshot();
+                self.status_note = tr_key(self.lang(), "common.ready").to_string();
+            }
             SettingOp::SetTheme(t) => {
                 self.settings.theme = t;
                 self.list_revision = self.list_revision.wrapping_add(1);
@@ -2046,7 +2393,10 @@ impl BulkUninstallerApp {
             SettingOp::AskRemoveLoudItems(v) => self.settings.ask_remove_loud_items = v,
             SettingOp::AutoLoadDefaultList(v) => self.settings.auto_load_default_list = v,
             SettingOp::SingleInstance(v) => self.settings.single_instance = v,
-            SettingOp::UseGroups(v) => self.settings.use_groups = v,
+            SettingOp::UseGroups(v) => {
+                self.settings.use_groups = v;
+                self.recompute_filtered();
+            }
             SettingOp::DoubleClick(a) => self.settings.double_click_action = a,
             SettingOp::ScanRegistry(v) => self.settings.discovery.scan_registry = v,
             SettingOp::ScanDrives(v) => self.settings.discovery.scan_drives = v,
@@ -2079,7 +2429,6 @@ impl BulkUninstallerApp {
                     .collect();
             }
             SettingOp::ComputeSizes(v) => self.settings.discovery.compute_sizes = v,
-            SettingOp::ExtractIcons(v) => self.settings.discovery.extract_icons = v,
             SettingOp::CacheCerts(v) => self.settings.discovery.cache_certificates = v,
             SettingOp::CacheAppInfo(v) => self.settings.cache_app_info = v,
             SettingOp::QuietAutomatization(v) => self.settings.discovery.quiet_automatization = v,
@@ -2104,17 +2453,51 @@ impl BulkUninstallerApp {
             SettingOp::ExternalEnable(v) => self.settings.external_enable = v,
             SettingOp::ExternalPreCommands(s) => self.settings.external_pre_commands = s,
             SettingOp::ExternalPostCommands(s) => self.settings.external_post_commands = s,
-            SettingOp::AutoJunkScan(v) => self.settings.auto_scan_junk_after_uninstall = v,
             SettingOp::RemoveJunkMode(m) => self.settings.remove_junk_mode = m,
             SettingOp::ShowAllBadJunk(v) => self.settings.show_all_bad_junk = v,
-            SettingOp::JunkMinConf(c) => self.settings.junk_min_confidence = c,
             SettingOp::BackupLeftoversMode(m) => self.settings.backup_leftovers_mode = m,
+            SettingOp::BrowseBackupDir => {
+                if let Some(dir) = win32::pick_folder(tr_key(self.lang(), "settings.grp.backup")) {
+                    self.settings.backup_dir = Some(dir);
+                    self.settings.backup_leftovers_mode = YesNoAsk::Yes;
+                }
+            }
+            SettingOp::AddProgramFolder => {
+                if let Some(dir) = win32::pick_folder(tr_key(self.lang(), "settings.fld.grp")) {
+                    if !self
+                        .settings
+                        .discovery
+                        .custom_program_dirs
+                        .iter()
+                        .any(|d| d == &dir)
+                    {
+                        self.settings.discovery.custom_program_dirs.push(dir);
+                    }
+                }
+            }
             SettingOp::CreateRegBackups(v) => self.settings.create_reg_backups = v,
+            SettingOp::FeedbackNagNeverShow(v) => self.settings.feedback_nag_never_show = v,
+            SettingOp::DpiAware(v) => self.settings.dpi_aware = v,
+            SettingOp::ShowTweaks(v) => {
+                self.settings.show_tweaks = v;
+                self.basic_filter.show_tweaks = v;
+                self.recompute_filtered();
+            }
+            SettingOp::AdvancedMode(v) => {
+                self.settings.advanced_mode = v;
+                self.advanced_mode = v;
+                self.recompute_filtered();
+            }
+            SettingOp::SendStatistics(v) => self.settings.send_statistics = v,
             SettingOp::LocalRatings(v) => self.settings.local_ratings_enabled = v,
-            SettingOp::ClearCertCache => {
-                let p = CertificateCache::default_path();
-                let _ = std::fs::remove_file(&p);
-                self.status_note = format!("Cleared certificate cache ({}).", p.display());
+            SettingOp::CheckForUpdates(v) => self.settings.check_for_updates = v,
+            SettingOp::ClearAllCaches => {
+                bcu_core::cache::clear_all_caches();
+                self.status_note = format!(
+                    "{}: {}",
+                    tr_key(self.lang(), "settings.misc.clear_cache"),
+                    bcu_core::cache::cache_dir().display()
+                );
             }
             SettingOp::ResetDefaults => {
                 let mut def = AppSettings::default();
@@ -2123,7 +2506,7 @@ impl BulkUninstallerApp {
                 self.sync_live_fields_from_settings();
                 self.recompute_filtered();
                 self.recompute_startup_snapshots();
-                self.status_note = "Restored default settings.".to_string();
+                self.status_note = tr_key(self.lang(), "common.ready").to_string();
             }
         }
         let _ = self.settings.save();
@@ -2162,6 +2545,28 @@ impl BulkUninstallerApp {
         settings.one_loud_limit = self.settings.one_loud_limit;
         settings.intelligent_sorting = self.settings.intelligent_uninstaller_sorting;
         settings.restore_points_mode = self.settings.restore_points_mode;
+        settings.retry_failed_once = self.settings.quiet_retry_failed_once;
+        settings.auto_kill_stuck_quiet = self.settings.quiet_auto_kill_stuck;
+        settings.quiet_automatization = self.settings.discovery.quiet_automatization;
+        settings.quiet_automatization_kill_stuck =
+            self.settings.discovery.quiet_automatization_kill_stuck;
+        settings.prevent_shutdown = self.settings.prevent_shutdown;
+        if self.settings.external_enable {
+            settings.pre_commands = self
+                .settings
+                .external_pre_commands
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            settings.post_commands = self
+                .settings
+                .external_post_commands
+                .lines()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+        }
         let auto_avail = settings.automatizer_exe.is_some();
 
         let sel_ids: HashSet<String> = selected.iter().map(|a| a.id.clone()).collect();
@@ -2319,7 +2724,9 @@ impl BulkUninstallerApp {
             "reload" => self.handle_message(Message::StartScan, context),
             "open_bcul" => self.handle_message(Message::OpenBculFile, context),
             "save_bcul" => self.handle_message(Message::SaveBculFile, context),
+            "save_default_bcul" => self.handle_message(Message::SaveDefaultBcul, context),
             "export_json" => self.handle_message(Message::ExportSelectedJson, context),
+            "export_xml" => self.handle_message(Message::ExportSelectedXml, context),
             "export_bat" => self.handle_message(Message::ExportSelectedBatch, context),
             "export_ps1" => self.handle_message(Message::ExportStorePs1, context),
             "toggle_legend" => self.show_legend = !self.show_legend,
@@ -2402,6 +2809,20 @@ impl BulkUninstallerApp {
                 if let Some(app) = self.effective_selected_apps(target_id.as_deref()).first() {
                     if let Some(reg) = app.registry_path.as_deref() {
                         win32::open_in_regedit(reg);
+                    }
+                }
+            }
+            "rename_key" => self.handle_message(Message::OpenRenameKey(target_id), context),
+            "take_ownership" => {
+                if let Some(app) = self.effective_selected_apps(target_id.as_deref()).first() {
+                    let target_path = app
+                        .install_location
+                        .as_deref()
+                        .or(app.uninstaller_full_filename.as_deref());
+                    if let Some(p) = target_path {
+                        match win32::take_ownership(p) {
+                            Ok(msg) | Err(msg) => self.status_note = msg,
+                        }
                     }
                 }
             }

@@ -2,11 +2,11 @@
 //! interactive squarified Treemap, and Color Legend.
 
 use crate::menus::{build_row_context_menu, build_table_context_menu};
-use crate::state::{BulkUninstallerApp, Message, TreemapCache};
+use crate::state::{BulkUninstallerApp, Message, TableRowEntry, TreemapCache};
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
-    compute_squarified_layout, format_kb, AppEntry, RowCategoryColor, SortColumn, TreemapInput,
-    TreemapRect,
+    compute_squarified_layout, format_kb, tr_key, AppEntry, RowCategoryColor, SortColumn,
+    TreemapInput, TreemapRect,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -17,6 +17,7 @@ pub fn build_table_and_treemap(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
+    let lang = app.lang();
     let sender = context.sender();
 
     // Column definitions: optional checkbox + icon + all 21 BCU columns
@@ -54,7 +55,7 @@ pub fn build_table_and_treemap(
         } else {
             ""
         };
-        let label = format!("{}{arrow}", col.header());
+        let label = format!("{}{arrow}", col.header_i18n(lang));
         header_cells.push(
             Button::new()
                 .grid_column(col_idx)
@@ -84,6 +85,7 @@ pub fn build_table_and_treemap(
         .content(Grid::new().columns(header_cols.clone()).column_spacing(10.0).children(header_cells));
 
     let apps_snapshot = Rc::clone(&app.filtered_apps_snapshot);
+    let table_rows = Rc::clone(&app.table_rows_snapshot);
     let selected_ids = Rc::new(app.selected_ids.clone());
     let icon_cache = Rc::new(app.icon_cache.clone());
     let use_checkboxes = app.use_checkboxes;
@@ -96,20 +98,52 @@ pub fn build_table_and_treemap(
 
     let virtual_rows = VirtualSource::new(
         app.list_revision,
-        apps_snapshot.len(),
+        table_rows.len(),
         {
+            let rows = Rc::clone(&table_rows);
             let snap = Rc::clone(&apps_snapshot);
-            move |idx| Key::from(snap[idx].id.as_str())
+            move |idx| match &rows[idx] {
+                TableRowEntry::GroupHeader(hdr) => Key::from(format!("grp:{hdr}")),
+                TableRowEntry::App(app_idx) => Key::from(snap[*app_idx].id.as_str()),
+            }
         },
         {
+            let rows = Rc::clone(&table_rows);
             let snap = Rc::clone(&apps_snapshot);
             let selected_ids = Rc::clone(&selected_ids);
             let icon_cache = Rc::clone(&icon_cache);
             let header_cols = header_cols.clone();
             let sender = sender.clone();
 
-            move |idx| {
-                let item = &snap[idx];
+            move |idx| match &rows[idx] {
+                TableRowEntry::GroupHeader(hdr) => {
+                    let hdr_bg = if is_dark {
+                        Color::argb(28, 255, 255, 255)
+                    } else {
+                        Color::argb(24, 15, 23, 42)
+                    };
+                    let hdr_fg = if is_dark {
+                        Color::argb(240, 147, 197, 253)
+                    } else {
+                        Color::argb(240, 29, 78, 216)
+                    };
+                    Border::new()
+                        .height(32.0)
+                        .padding(Thickness::new(12.0, 4.0, 8.0, 2.0))
+                        .background(hdr_bg)
+                        .border_brush(ThemeBrush::CardStroke)
+                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                        .content(
+                            TextBlock::new()
+                                .text(hdr.as_str())
+                                .font_size(12.5)
+                                .font_weight(FontWeight::BOLD)
+                                .foreground(hdr_fg)
+                                .vertical_alignment(VerticalAlignment::Center),
+                        )
+                }
+                TableRowEntry::App(app_idx) => {
+                    let item = &snap[*app_idx];
                 let is_selected = selected_ids.contains(&item.id);
                 let (bg, accent): (Brush, Brush) = if is_selected {
                     (
@@ -177,7 +211,7 @@ pub fn build_table_and_treemap(
                 c_idx += 1;
 
                 for &col in SortColumn::ALL {
-                    let text = col.cell_text(item);
+                    let text = col.cell_text_i18n(item, lang);
                     let align = if col == SortColumn::Size {
                         TextAlignment::Right
                     } else {
@@ -223,7 +257,7 @@ pub fn build_table_and_treemap(
                         }
                     })
                     .on_double_tapped(move || {
-                        let _ = s_dbl.send(Message::OpenProperties(Some(id_dbl.clone())));
+                        let _ = s_dbl.send(Message::RowDoubleTapped(id_dbl.clone()));
                     })
                     .content(
                         Grid::new()
@@ -231,6 +265,7 @@ pub fn build_table_and_treemap(
                             .column_spacing(10.0)
                             .children(row_cells),
                     )
+                }
             }
         },
     );
@@ -261,7 +296,7 @@ pub fn build_table_and_treemap(
                         .content(
                             ItemsRepeater::new()
                                 .virtual_source(virtual_rows)
-                                .menu(build_table_context_menu(advanced_mode, sender)),
+                                .menu(build_table_context_menu(advanced_mode, lang, sender)),
                         ),
                 )),
         );
@@ -295,13 +330,14 @@ fn build_color_legend(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> Border {
+    let lang = app.lang();
     let items = [
-        ("Verified cert", RowCategoryColor::VerifiedCert),
-        ("Unverified cert", RowCategoryColor::UnverifiedCert),
-        ("Invalid / Missing", RowCategoryColor::InvalidOrMissing),
-        ("Orphaned / Portable", RowCategoryColor::Orphaned),
-        ("Windows Feature", RowCategoryColor::WindowsFeature),
-        ("Store App", RowCategoryColor::StoreApp),
+        (tr_key(lang, "legend.verified"), RowCategoryColor::VerifiedCert),
+        (tr_key(lang, "legend.unverified"), RowCategoryColor::UnverifiedCert),
+        (tr_key(lang, "legend.invalid"), RowCategoryColor::InvalidOrMissing),
+        (tr_key(lang, "legend.unregistered"), RowCategoryColor::Orphaned),
+        (tr_key(lang, "legend.winfeature"), RowCategoryColor::WindowsFeature),
+        (tr_key(lang, "legend.store"), RowCategoryColor::StoreApp),
     ];
 
     let is_dark = app.is_dark_theme();
@@ -354,7 +390,7 @@ fn build_color_legend(
                         .style(ButtonStyle::Subtle)
                         .vertical_alignment(VerticalAlignment::Center)
                         .padding(Thickness::new(8.0, 3.0, 8.0, 3.0))
-                        .content(TextBlock::new().text("Hide legend").font_size(12.0))
+                        .content(TextBlock::new().text(tr_key(lang, "common.close")).font_size(12.0))
                         .on_click(context.message(Message::ToggleLegend(false))),
                 )),
         )
@@ -466,6 +502,7 @@ fn build_treemap_card(
                 tile.tooltip(tip).menu(build_row_context_menu(
                     r.item.id,
                     app.advanced_mode,
+                    app.lang(),
                     sender.clone(),
                 ))
             } else {
@@ -491,12 +528,12 @@ fn build_treemap_card(
                         .children((
                             TextBlock::new()
                                 .grid_column(0)
-                                .text("Disk Footprint Treemap")
+                                .text(tr_key(app.lang(), "treemap.title"))
                                 .font_size(12.5)
                                 .font_weight(FontWeight::SEMI_BOLD),
                             CheckBox::new()
                                 .grid_column(1)
-                                .content("Log scale")
+                                .content(tr_key(app.lang(), "treemap.log_scale"))
                                 .is_checked(app.treemap_log_scale)
                                 .on_is_checked_changed(context.callback(|v: Option<bool>| {
                                     Message::ToggleLogTreemap(v.unwrap_or(true))

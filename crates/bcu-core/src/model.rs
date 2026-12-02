@@ -28,6 +28,31 @@ pub enum UninstallerType {
 }
 
 impl UninstallerType {
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Unknown => "utype.unknown",
+            Self::Msiexec => "utype.msiexec",
+            Self::InnoSetup => "utype.inno",
+            Self::Steam => "utype.steam",
+            Self::Nsis => "utype.nsis",
+            Self::InstallShield => "utype.installshield",
+            Self::SdbInst => "utype.sdbinst",
+            Self::WindowsFeature => "utype.winfeature",
+            Self::WindowsUpdate => "utype.winupdate",
+            Self::StoreApp => "utype.storeapp",
+            Self::SimpleDelete => "utype.simpledelete",
+            Self::Chocolatey => "utype.chocolatey",
+            Self::Oculus => "utype.oculus",
+            Self::PowerShell => "utype.powershell",
+            Self::WinGet => "utype.winget",
+            Self::Scoop => "utype.scoop",
+        }
+    }
+
+    pub fn display_name_i18n(self, lang: &str) -> &'static str {
+        crate::i18n::tr_key(lang, self.i18n_key())
+    }
+
     pub const fn display_name(self) -> &'static str {
         match self {
             Self::Unknown => "Unknown",
@@ -61,6 +86,17 @@ pub enum MachineType {
 }
 
 impl MachineType {
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::Unknown => "arch.unknown",
+            Self::X86 => "arch.x86",
+            Self::X64 => "arch.x64",
+            Self::Ia64 => "arch.ia64",
+            Self::Arm64 => "arch.arm64",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unknown => "Unknown",
@@ -82,6 +118,16 @@ pub enum CertificateStatus {
 }
 
 impl CertificateStatus {
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::Unknown => "cert.unknown",
+            Self::NotFound => "cert.not_found",
+            Self::Unverified => "cert.unverified",
+            Self::Verified => "cert.verified",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Unknown => "Unknown",
@@ -126,6 +172,16 @@ pub enum IntegrityStatus {
 }
 
 impl IntegrityStatus {
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::Good => "integ.good",
+            Self::NoUninstaller => "integ.no_uninst",
+            Self::NoRegistry => "integ.no_reg",
+            Self::MissingBoth => "integ.missing_both",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Good => "Good",
@@ -147,6 +203,17 @@ pub enum ConfidenceLevel {
 }
 
 impl ConfidenceLevel {
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::VeryGood => "conf.very_good",
+            Self::Good => "conf.good",
+            Self::Questionable => "conf.questionable",
+            Self::Bad => "conf.bad",
+            Self::Unknown => "conf.unknown",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn from_score(score: i32, has_records: bool) -> Self {
         if !has_records {
             Self::Unknown
@@ -180,10 +247,16 @@ pub struct DiscoveryConfig {
     pub custom_program_dirs: Vec<PathBuf>,
     pub test_certificates: bool,
     pub cache_certificates: bool,
+    #[serde(default = "default_true_cfg")]
+    pub cache_app_info: bool,
     pub compute_sizes: bool,
     pub extract_icons: bool,
     pub quiet_automatization: bool,
     pub quiet_automatization_kill_stuck: bool,
+}
+
+fn default_true_cfg() -> bool {
+    true
 }
 
 impl Default for DiscoveryConfig {
@@ -205,6 +278,7 @@ impl Default for DiscoveryConfig {
             custom_program_dirs: Vec::new(),
             test_certificates: true,
             cache_certificates: true,
+            cache_app_info: true,
             compute_sizes: true,
             extract_icons: true,
             quiet_automatization: true,
@@ -213,7 +287,7 @@ impl Default for DiscoveryConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppEntry {
     pub id: String,
     pub raw_display_name: Option<String>,

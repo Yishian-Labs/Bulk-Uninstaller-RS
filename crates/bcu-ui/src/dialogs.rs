@@ -1,9 +1,13 @@
-//! Native WinUI 3 Modal Dialogs (`Properties`, `Edit Note`, `Advanced Clipboard`, `About`).
+//! Native WinUI 3 Modal Dialogs (`Properties`, `Edit Note`, `RenameKey`, `Advanced Clipboard`,
+//! `TargetWindow`, `UninstallWizard`, `UninstallProgress`, `JunkReview`, `FirstStart`, `About`).
 
 use crate::leftovers_page::confidence_badge_style;
-use crate::state::{ActiveDialog, BulkUninstallerApp, Message};
+use crate::state::{ActiveDialog, BulkUninstallerApp, Message, SettingOp};
 use bcu_core::uninstaller::{RestorePointsMode, TargetMatchResult, UninstallStatus};
-use bcu_core::{format_clipboard_template, format_kb, ConfidenceLevel};
+use bcu_core::{
+    format_clipboard_template, format_kb, tr_fmt, tr_key, ConfidenceLevel, ThemePreference,
+    BCU_LANGUAGES,
+};
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -12,14 +16,24 @@ pub fn attach_active_dialog(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
+    let lang = app.lang();
     match &app.dialog {
         ActiveDialog::None => root,
-        ActiveDialog::Properties(app_id) => {
-            let Some(entry) = app.apps.iter().find(|a| &a.id == app_id) else {
+        ActiveDialog::Properties {
+            ids,
+            active_idx,
+            reg_values,
+        } => {
+            let Some(entry) = ids
+                .get(*active_idx)
+                .and_then(|id| app.apps.iter().find(|a| &a.id == id))
+            else {
                 return root;
             };
 
-            let yn = |b: bool| if b { "Yes" } else { "No" }.to_string();
+            let yn = |b: bool| {
+                tr_key(lang, if b { "common.yes" } else { "common.no" }).to_string()
+            };
             let or_dash = |s: &str| {
                 if s.trim().is_empty() {
                     "—".to_string()
@@ -34,7 +48,7 @@ pub fn attach_active_dialog(
                     .unwrap_or_else(|| "—".to_string())
             };
 
-            let render_kv_rows = |items: Vec<(&'static str, String)>| -> View {
+            let render_kv_rows = |items: Vec<(String, String)>| -> View {
                 let rows: Vec<View> = items
                     .into_iter()
                     .map(|(k, v)| {
@@ -44,7 +58,7 @@ pub fn attach_active_dialog(
                             .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
                             .content(
                                 Grid::new()
-                                    .columns([GridLength::Pixel(168.0), GridLength::STAR])
+                                    .columns([GridLength::Pixel(176.0), GridLength::STAR])
                                     .column_spacing(8.0)
                                     .children((
                                         TextBlock::new()
@@ -72,34 +86,69 @@ pub fn attach_active_dialog(
                 .spacing(6.0)
                 .children((
                     Button::new()
-                        .content(if app.properties_tab == 0 { "• Overview" } else { "Overview" })
+                        .style(if app.properties_tab == 0 {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .content(tr_key(lang, "props.tab.overview"))
                         .on_click(context.message(Message::PropertiesTabChanged(0))),
                     Button::new()
-                        .content(if app.properties_tab == 1 { "• Uninstaller" } else { "Uninstaller" })
+                        .style(if app.properties_tab == 1 {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .content(tr_key(lang, "props.tab.fileinfo"))
                         .on_click(context.message(Message::PropertiesTabChanged(1))),
                     Button::new()
-                        .content(if app.properties_tab == 2 { "• Registry" } else { "Registry" })
+                        .style(if app.properties_tab == 2 {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .content(tr_key(lang, "props.tab.registry"))
                         .on_click(context.message(Message::PropertiesTabChanged(2))),
                     Button::new()
-                        .content(if app.properties_tab == 3 { "• Certificates" } else { "Certificates" })
+                        .style(if app.properties_tab == 3 {
+                            ButtonStyle::Accent
+                        } else {
+                            ButtonStyle::Subtle
+                        })
+                        .content(tr_key(lang, "props.tab.cert"))
                         .on_click(context.message(Message::PropertiesTabChanged(3))),
                 ));
 
+            let k_str = |key: &str| tr_key(lang, key).to_string();
+
             let tab_body: View = match app.properties_tab {
                 1 => {
+                    let file_size_str = entry
+                        .uninstaller_full_filename
+                        .as_ref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map(|m| format_kb((m.len() / 1024).max(1)))
+                        .unwrap_or_else(|| "—".to_string());
                     let mut items = vec![
-                        ("Uninstaller Kind", entry.uninstaller_kind.display_name().to_string()),
-                        ("Discovery Source", format!("{:?}", entry.discovery_source)),
-                        ("Uninstall Possible", yn(entry.uninstall_possible())),
-                        ("Quiet Uninstall Possible", yn(entry.quiet_uninstall_possible())),
-                        ("Uninstall String", opt_str(entry.uninstall_string.as_deref())),
-                        ("Quiet Uninstall String", opt_str(entry.quiet_uninstall_string.as_deref())),
-                        ("Modify Path", opt_str(entry.modify_path.as_deref())),
-                        ("Uninstaller File", opt_path(entry.uninstaller_full_filename.as_ref())),
-                        ("Uninstaller Location", opt_path(entry.uninstaller_location.as_ref())),
-                        ("Install Location", opt_path(entry.install_location.as_ref())),
-                        ("Install Source", opt_path(entry.install_source.as_ref())),
-                        ("Display Icon", opt_str(entry.display_icon.as_deref())),
+                        (
+                            k_str("col.kind"),
+                            entry.uninstaller_kind.display_name_i18n(lang).to_string(),
+                        ),
+                        (
+                            k_str("settings.det.grp_sources"),
+                            format!("{:?}", entry.discovery_source),
+                        ),
+                        (k_str("props.uninstall_possible"), yn(entry.uninstall_possible())),
+                        (k_str("props.quiet_possible"), yn(entry.quiet_uninstall_possible())),
+                        (k_str("col.uninstall_cmd"), opt_str(entry.uninstall_string.as_deref())),
+                        (k_str("col.quiet_cmd"), opt_str(entry.quiet_uninstall_string.as_deref())),
+                        (k_str("props.modify_path"), opt_str(entry.modify_path.as_deref())),
+                        (k_str("props.uninst_file"), opt_path(entry.uninstaller_full_filename.as_ref())),
+                        (k_str("props.file_size"), file_size_str),
+                        (k_str("props.uninst_loc"), opt_path(entry.uninstaller_location.as_ref())),
+                        (k_str("col.install_loc"), opt_path(entry.install_location.as_ref())),
+                        (k_str("col.install_src"), opt_path(entry.install_source.as_ref())),
+                        ("Display Icon".to_string(), opt_str(entry.display_icon.as_deref())),
                     ];
                     if !entry.sorted_executables.is_empty() {
                         let list = entry
@@ -108,7 +157,7 @@ pub fn attach_active_dialog(
                             .map(|p| p.to_string_lossy().to_string())
                             .collect::<Vec<_>>()
                             .join("\n");
-                        items.push(("Detected Executables", list));
+                        items.push((k_str("props.execs"), list));
                     }
                     if !entry.additional_junk_paths.is_empty() {
                         let junk = entry
@@ -117,25 +166,52 @@ pub fn attach_active_dialog(
                             .map(|p| p.to_string_lossy().to_string())
                             .collect::<Vec<_>>()
                             .join("\n");
-                        items.push(("Additional Paths", junk));
+                        items.push((k_str("props.extra_paths"), junk));
                     }
                     render_kv_rows(items)
                 }
                 2 => {
                     let reg_items = vec![
-                        ("Is Registered", yn(entry.is_registered)),
-                        ("Registry Path", opt_str(entry.registry_path.as_deref())),
-                        ("Registry Key Name", opt_str(entry.registry_key_name.as_deref())),
-                        ("Parent Key Name", opt_str(entry.parent_key_name.as_deref())),
-                        ("Product Code / GUID", opt_str(entry.bundle_provider_key.as_deref())),
-                        ("Rating ID", opt_str(entry.rating_id.as_deref())),
+                        (k_str("col.unregistered"), yn(entry.is_orphaned)),
+                        (k_str("ctx.app.copy_reg"), opt_str(entry.registry_path.as_deref())),
+                        (k_str("col.reg_key"), opt_str(entry.registry_key_name.as_deref())),
+                        (k_str("props.parent_key"), opt_str(entry.parent_key_name.as_deref())),
+                        (k_str("col.guid"), opt_str(entry.bundle_provider_key.as_deref())),
+                        (k_str("props.rating_id"), opt_str(entry.rating_id.as_deref())),
                     ];
                     let mut parts: Vec<View> = vec![render_kv_rows(reg_items)];
                     if let Some(reg) = entry.registry_path.clone() {
+                        let eid = entry.id.clone();
                         parts.push(
-                            Button::new()
-                                .content("Open key in Regedit")
-                                .on_click(context.message(Message::OpenAppRegedit(reg)))
+                            StackPanel::new()
+                                .orientation(Orientation::Horizontal)
+                                .spacing(8.0)
+                                .children((
+                                    Button::new()
+                                        .content(tr_key(lang, "props.open_regedit"))
+                                        .on_click(context.message(Message::OpenAppRegedit(reg))),
+                                    Button::new()
+                                        .content(tr_key(lang, "ctx.app.rename_reg"))
+                                        .on_click(context.message(Message::OpenRenameKey(Some(eid)))),
+                                ))
+                                .into(),
+                        );
+                    }
+                    if !reg_values.is_empty() {
+                        parts.push(
+                            TextBlock::new()
+                                .text(format!("{} ({})", tr_key(lang, "props.reg_values"), reg_values.len()))
+                                .font_weight(FontWeight::SEMI_BOLD)
+                                .margin(Thickness::new(0.0, 6.0, 0.0, 2.0))
+                                .into(),
+                        );
+                        parts.push(render_kv_rows(reg_values.clone()));
+                    } else if !entry.is_registered {
+                        parts.push(
+                            TextBlock::new()
+                                .text(tr_key(lang, "props.err.no_reg"))
+                                .font_size(12.0)
+                                .foreground(Color::argb(180, 200, 200, 200))
                                 .into(),
                         );
                     }
@@ -148,13 +224,13 @@ pub fn attach_active_dialog(
                             or_dash(&ci.issuer),
                             yn(ci.verified),
                         ),
-                        None => ("—".to_string(), "—".to_string(), "No".to_string()),
+                        None => ("—".to_string(), "—".to_string(), yn(false)),
                     };
                     let mut cert_items = vec![
-                        ("Certificate Status", entry.certificate.label().to_string()),
-                        ("Chain Verified", valid),
-                        ("Subject", subj),
-                        ("Issuer", iss),
+                        (k_str("col.certificate"), entry.certificate.label_i18n(lang).to_string()),
+                        (k_str("props.chain_verified"), valid),
+                        (k_str("props.subject"), subj),
+                        (k_str("props.issuer"), iss),
                     ];
                     let tested: Vec<String> = entry
                         .sorted_executables
@@ -164,81 +240,125 @@ pub fn attach_active_dialog(
                         .map(|p| p.to_string_lossy().to_string())
                         .collect();
                     if !tested.is_empty() {
-                        cert_items.push(("Checked Binaries", tested.join("\n")));
+                        cert_items.push((k_str("props.checked_bins"), tested.join("\n")));
                     }
                     render_kv_rows(cert_items)
                 }
                 _ => render_kv_rows(vec![
-                    ("Display Name", or_dash(&entry.display_name)),
-                    ("Raw Display Name", opt_str(entry.raw_display_name.as_deref())),
-                    ("Display Name Trimmed", or_dash(&entry.display_name_trimmed())),
-                    ("Publisher", or_dash(&entry.publisher)),
-                    ("Publisher Trimmed", or_dash(&entry.publisher_trimmed())),
-                    ("Version", or_dash(&entry.display_version)),
-                    ("Install Date", opt_str(entry.install_date.as_deref())),
-                    ("Estimated Size", entry.format_size()),
-                    ("Architecture", entry.is_64_bit.label().to_string()),
-                    ("Uninstaller Kind", entry.uninstaller_kind.display_name().to_string()),
-                    ("Discovery Source", format!("{:?}", entry.discovery_source)),
-                    ("Certificate", entry.certificate.label().to_string()),
-                    ("Integrity", entry.integrity().label().to_string()),
-                    ("Uninstall Possible", yn(entry.uninstall_possible())),
-                    ("Quiet Uninstall Possible", yn(entry.quiet_uninstall_possible())),
-                    ("Is Registered", yn(entry.is_registered)),
-                    ("Is Unregistered / Orphan", yn(entry.is_orphaned)),
-                    ("System Component", yn(entry.system_component)),
-                    ("Protected", yn(entry.is_protected)),
-                    ("Is Update", yn(entry.is_update)),
-                    ("Script Tweak", yn(entry.is_script_tweak)),
-                    ("Web Browser", yn(entry.is_web_browser)),
-                    ("Startup Entries", yn(entry.has_startups)),
-                    ("Is Valid", yn(entry.is_valid)),
-                    ("Product Code (GUID)", opt_str(entry.bundle_provider_key.as_deref())),
-                    ("Rating ID", opt_str(entry.rating_id.as_deref())),
-                    ("Install Location", opt_path(entry.install_location.as_ref())),
-                    ("Install Source", opt_path(entry.install_source.as_ref())),
-                    ("Uninstaller File", opt_path(entry.uninstaller_full_filename.as_ref())),
-                    ("Uninstall String", opt_str(entry.uninstall_string.as_deref())),
-                    ("Quiet Uninstall String", opt_str(entry.quiet_uninstall_string.as_deref())),
-                    ("Modify Path", opt_str(entry.modify_path.as_deref())),
-                    ("Display Icon", opt_str(entry.display_icon.as_deref())),
-                    ("About URL", opt_str(entry.about_url.as_deref())),
-                    ("Comment", opt_str(entry.comment.as_deref())),
-                    ("Custom Note", opt_str(entry.custom_note.as_deref())),
-                    ("Registry Path", opt_str(entry.registry_path.as_deref())),
+                    (k_str("col.name"), or_dash(&entry.display_name)),
+                    (k_str("props.raw_name"), opt_str(entry.raw_display_name.as_deref())),
+                    (k_str("props.trimmed_name"), or_dash(&entry.display_name_trimmed())),
+                    (k_str("col.publisher"), or_dash(&entry.publisher)),
+                    (k_str("props.trimmed_pub"), or_dash(&entry.publisher_trimmed())),
+                    (k_str("col.version"), or_dash(&entry.display_version)),
+                    (k_str("col.install_date"), opt_str(entry.install_date.as_deref())),
+                    (k_str("col.size"), entry.format_size()),
+                    (k_str("col.is64"), entry.is_64_bit.label_i18n(lang).to_string()),
+                    (
+                        k_str("col.kind"),
+                        entry.uninstaller_kind.display_name_i18n(lang).to_string(),
+                    ),
+                    (k_str("col.certificate"), entry.certificate.label_i18n(lang).to_string()),
+                    (k_str("col.integrity"), entry.integrity().label_i18n(lang).to_string()),
+                    (k_str("props.uninstall_possible"), yn(entry.uninstall_possible())),
+                    (k_str("props.quiet_possible"), yn(entry.quiet_uninstall_possible())),
+                    (k_str("col.unregistered"), yn(entry.is_orphaned)),
+                    (k_str("col.syscomp"), yn(entry.system_component)),
+                    (k_str("col.protected"), yn(entry.is_protected)),
+                    (k_str("col.update"), yn(entry.is_update)),
+                    (k_str("col.script_tweak"), yn(entry.is_script_tweak)),
+                    (k_str("col.web_browser"), yn(entry.is_web_browser)),
+                    (k_str("col.startup"), yn(entry.has_startups)),
+                    (k_str("col.valid"), yn(entry.is_valid)),
+                    (k_str("col.guid"), opt_str(entry.bundle_provider_key.as_deref())),
+                    (k_str("props.rating_id"), opt_str(entry.rating_id.as_deref())),
+                    (k_str("col.install_loc"), opt_path(entry.install_location.as_ref())),
+                    (k_str("col.install_src"), opt_path(entry.install_source.as_ref())),
+                    (k_str("props.uninst_file"), opt_path(entry.uninstaller_full_filename.as_ref())),
+                    (k_str("col.uninstall_cmd"), opt_str(entry.uninstall_string.as_deref())),
+                    (k_str("col.quiet_cmd"), opt_str(entry.quiet_uninstall_string.as_deref())),
+                    (k_str("props.modify_path"), opt_str(entry.modify_path.as_deref())),
+                    (k_str("col.about_url"), opt_str(entry.about_url.as_deref())),
+                    (k_str("props.comment"), opt_str(entry.comment.as_deref())),
+                    (k_str("col.note"), opt_str(entry.custom_note.as_deref())),
+                    (k_str("ctx.app.copy_reg"), opt_str(entry.registry_path.as_deref())),
                 ]),
             };
 
+            let mut header_children: Vec<View> = Vec::new();
+            if ids.len() > 1 {
+                let prev_i = active_idx.saturating_sub(1);
+                let next_i = (*active_idx + 1).min(ids.len() - 1);
+                header_children.push(
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                        .column_spacing(8.0)
+                        .children((
+                            Button::new()
+                                .grid_column(0)
+                                .content(tr_key(lang, "props.prev"))
+                                .is_enabled(*active_idx > 0)
+                                .on_click(context.message(Message::PropertiesSwitchApp(prev_i))),
+                            TextBlock::new()
+                                .grid_column(1)
+                                .horizontal_alignment(HorizontalAlignment::Center)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .text(format!(
+                                    "{} / {} — {}",
+                                    active_idx + 1,
+                                    ids.len(),
+                                    entry.display_name
+                                ))
+                                .font_weight(FontWeight::SEMI_BOLD),
+                            Button::new()
+                                .grid_column(2)
+                                .content(tr_key(lang, "props.next"))
+                                .is_enabled(*active_idx + 1 < ids.len())
+                                .on_click(context.message(Message::PropertiesSwitchApp(next_i))),
+                        ))
+                        .into(),
+                );
+            }
+            header_children.push(tab_bar.into());
+            header_children.push(
+                ScrollViewer::new()
+                    .max_height(420.0)
+                    .content(tab_body)
+                    .into(),
+            );
+
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title(format!("Properties — {}", entry.display_name))
-                .close_button_text("Close")
+                .title(tr_fmt(lang, "props.title", &[&entry.display_name]))
+                .primary_button_text(tr_key(lang, "props.save_file"))
+                .close_button_text(tr_key(lang, "common.close"))
                 .content(
                     StackPanel::new()
                         .max_width(492.0)
                         .spacing(8.0)
-                        .children((
-                            tab_bar,
-                            ScrollViewer::new()
-                                .max_height(430.0)
-                                .content(tab_body),
-                        )),
+                        .children(header_children),
                 )
-                .on_closed(context.callback(|_| Message::CloseDialog));
+                .on_closed(context.callback(|res: ContentDialogResult| {
+                    if res == ContentDialogResult::Primary {
+                        Message::ExportPropertiesTxt
+                    } else {
+                        Message::CloseDialog
+                    }
+                }));
 
             root.content_dialog(dialog)
         }
         ActiveDialog::EditNote => {
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("Edit Custom Note")
-                .primary_button_text("Save")
-                .close_button_text("Cancel")
+                .title(tr_key(lang, "dlg.note.title"))
+                .primary_button_text(tr_key(lang, "common.save"))
+                .close_button_text(tr_key(lang, "common.cancel"))
                 .default_button(ContentDialogButton::Primary)
                 .content(
                     TextBox::new()
                         .min_width(400.0)
-                        .placeholder_text("Enter custom note for selected application(s)...")
+                        .placeholder_text(tr_key(lang, "dlg.note.ph"))
                         .text(&app.note_draft)
                         .on_text_changed(
                             context.callback(|s: Rc<str>| Message::NoteDraftChanged(s.to_string())),
@@ -247,6 +367,36 @@ pub fn attach_active_dialog(
                 .on_closed(context.callback(|res: ContentDialogResult| {
                     if res == ContentDialogResult::Primary {
                         Message::SaveNote
+                    } else {
+                        Message::CloseDialog
+                    }
+                }));
+
+            root.content_dialog(dialog)
+        }
+        ActiveDialog::RenameKey { reg_path, draft, .. } => {
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(tr_key(lang, "dlg.rename.title"))
+                .primary_button_text(tr_key(lang, "common.save"))
+                .close_button_text(tr_key(lang, "common.cancel"))
+                .default_button(ContentDialogButton::Primary)
+                .content(
+                    StackPanel::new().min_width(420.0).spacing(8.0).children((
+                        TextBlock::new()
+                            .text(tr_fmt(lang, "dlg.rename.desc", &[reg_path]))
+                            .font_size(12.0)
+                            .text_wrapping(TextWrapping::Wrap),
+                        TextBox::new()
+                            .text(draft)
+                            .on_text_changed(context.callback(|s: Rc<str>| {
+                                Message::RenameDraftChanged(s.to_string())
+                            })),
+                    )),
+                )
+                .on_closed(context.callback(|res: ContentDialogResult| {
+                    if res == ContentDialogResult::Primary {
+                        Message::ConfirmRenameKey
                     } else {
                         Message::CloseDialog
                     }
@@ -263,14 +413,14 @@ pub fn attach_active_dialog(
 
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("Advanced Clipboard Copy")
-                .primary_button_text("Copy to Clipboard")
-                .close_button_text("Cancel")
+                .title(tr_key(lang, "dlg.clip.title"))
+                .primary_button_text(tr_key(lang, "dlg.clip.copy"))
+                .close_button_text(tr_key(lang, "common.cancel"))
                 .default_button(ContentDialogButton::Primary)
                 .content(
                     StackPanel::new().min_width(480.0).spacing(8.0).children((
                         TextBlock::new()
-                            .text("Placeholders: {DisplayName}, {Publisher}, {DisplayVersion}, {BundleProviderKey}, {UninstallString}, {QuietUninstallString}, {RegistryPath}, {InstallLocation}, {EstimatedSize}, {AboutUrl}, {CustomNote}")
+                            .text("{DisplayName}, {Publisher}, {DisplayVersion}, {BundleProviderKey}, {UninstallString}, {QuietUninstallString}, {RegistryPath}, {InstallLocation}, {EstimatedSize}, {AboutUrl}, {CustomNote}")
                             .font_size(12.0)
                             .text_wrapping(TextWrapping::Wrap),
                         TextBox::new()
@@ -279,7 +429,7 @@ pub fn attach_active_dialog(
                                 Message::ClipboardTemplateDraftChanged(s.to_string())
                             })),
                         TextBlock::new()
-                            .text(format!("Preview: {preview}"))
+                            .text(preview)
                             .font_size(12.0)
                             .text_wrapping(TextWrapping::Wrap),
                     )),
@@ -297,8 +447,8 @@ pub fn attach_active_dialog(
         ActiveDialog::About => {
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("About Bulk-Uninstaller-RS")
-                .close_button_text("Close")
+                .title(tr_key(lang, "dlg.about.title"))
+                .close_button_text(tr_key(lang, "common.close"))
                 .content(
                     StackPanel::new().spacing(8.0).min_width(420.0).children((
                         TextBlock::new()
@@ -306,10 +456,10 @@ pub fn attach_active_dialog(
                             .font_size(18.0)
                             .font_weight(FontWeight::SEMI_BOLD),
                         TextBlock::new()
-                            .text("Native Rust + WinUI 3 (windows-reactor) port inspired by Bulk Crap Uninstaller (BCUninstaller).")
+                            .text(tr_key(lang, "dlg.about.desc"))
                             .text_wrapping(TextWrapping::Wrap),
                         TextBlock::new()
-                            .text("Licensed under Apache License 2.0.\nAttribution: Copyright 2017 Marcin Szeniak (Klocman) and BCUninstaller contributors.")
+                            .text(tr_key(lang, "about.license"))
                             .text_wrapping(TextWrapping::Wrap),
                     )),
                 )
@@ -325,10 +475,24 @@ pub fn attach_active_dialog(
                 }) => {
                     let matched = app.apps.iter().find(|a| &a.id == app_id);
                     let title = matched
-                        .map(|a| format!("{} ({})", a.display_name, a.uninstaller_kind.display_name()))
+                        .map(|a| {
+                            format!(
+                                "{} ({})",
+                                a.display_name,
+                                a.uninstaller_kind.display_name_i18n(lang)
+                            )
+                        })
                         .unwrap_or_else(|| app_id.clone());
                     let sub = matched
-                        .map(|a| format!("Publisher: {} • Size: {}", a.publisher, a.format_size()))
+                        .map(|a| {
+                            format!(
+                                "{}: {} • {}: {}",
+                                tr_key(lang, "col.publisher"),
+                                a.publisher,
+                                tr_key(lang, "col.size"),
+                                a.format_size()
+                            )
+                        })
                         .unwrap_or_default();
                     let sel_id = app_id.clone();
                     Border::new()
@@ -338,12 +502,12 @@ pub fn attach_active_dialog(
                         .content(
                             StackPanel::new().spacing(6.0).children((
                                 TextBlock::new()
-                                    .text(format!("Matched Installed App: {title}"))
+                                    .text(tr_fmt(lang, "target.matched", &[&title]))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .text_wrapping(TextWrapping::Wrap),
                                 TextBlock::new().text(sub).font_size(12.0),
                                 TextBlock::new()
-                                    .text(format!("Target: {}", resolved_path.display()))
+                                    .text(resolved_path.display().to_string())
                                     .font_size(12.0)
                                     .text_wrapping(TextWrapping::Wrap),
                                 StackPanel::new()
@@ -351,12 +515,12 @@ pub fn attach_active_dialog(
                                     .spacing(8.0)
                                     .children((
                                         Button::new()
-                                            .content("Select in List")
+                                            .content(tr_key(lang, "target.select_list"))
                                             .on_click(context.message(
                                                 Message::SelectMatchedTargetApp(sel_id),
                                             )),
                                         Button::new()
-                                            .content("Uninstall Application...")
+                                            .content(tr_key(lang, "target.uninstall_btn"))
                                             .on_click(context.message(Message::UninstallTargetResult)),
                                     )),
                             )),
@@ -373,22 +537,24 @@ pub fn attach_active_dialog(
                     .content(
                         StackPanel::new().spacing(6.0).children((
                             TextBlock::new()
-                                .text(format!("Folder / Standalone Target: {}", syn.display_name))
+                                .text(tr_fmt(lang, "target.standalone", &[&syn.display_name]))
                                 .font_weight(FontWeight::SEMI_BOLD)
                                 .text_wrapping(TextWrapping::Wrap),
                             TextBlock::new()
                                 .text(format!(
-                                    "No registry entry matched. Size: {} • Executables: {}",
+                                    "{}: {} • {}: {}",
+                                    tr_key(lang, "col.size"),
                                     syn.format_size(),
+                                    tr_key(lang, "props.execs"),
                                     syn.sorted_executables.len()
                                 ))
                                 .font_size(12.0),
                             TextBlock::new()
-                                .text(format!("Folder: {}", resolved_path.display()))
+                                .text(resolved_path.display().to_string())
                                 .font_size(12.0)
                                 .text_wrapping(TextWrapping::Wrap),
                             Button::new()
-                                .content("Force Uninstall Folder (SimpleDelete)...")
+                                .content(tr_key(lang, "target.force_dir"))
                                 .on_click(context.message(Message::UninstallTargetResult)),
                         )),
                     )
@@ -405,16 +571,20 @@ pub fn attach_active_dialog(
                     )
                     .into(),
                 None => TextBlock::new()
-                    .text("Pick a running window, .exe, .lnk shortcut, or folder to locate its uninstaller.")
+                    .text(tr_key(lang, "target.hint"))
                     .font_size(12.0)
-                    .foreground(Color::argb(180, 220, 220, 220))
+                    .foreground(Color::argb(180, 200, 200, 200))
                     .into(),
             };
 
             let cap_btn_label = if app.target_state.countdown_secs > 0 {
-                format!("Capturing in {}s...", app.target_state.countdown_secs)
+                tr_fmt(
+                    lang,
+                    "target.capturing",
+                    &[&app.target_state.countdown_secs.to_string()],
+                )
             } else {
-                "Capture Window under Cursor (3s)".to_string()
+                tr_key(lang, "target.capture").to_string()
             };
 
             let mut body_children: Vec<View> = vec![
@@ -430,10 +600,10 @@ pub fn attach_active_dialog(
                             .spacing(8.0)
                             .children((
                                 Button::new()
-                                    .content("Browse EXE / Shortcut...")
+                                    .content(tr_key(lang, "target.browse_exe"))
                                     .on_click(context.message(Message::PickTargetExecutable)),
                                 Button::new()
-                                    .content("Browse Folder...")
+                                    .content(tr_key(lang, "target.browse_dir"))
                                     .on_click(context.message(Message::PickTargetFolder)),
                             )),
                     ))
@@ -455,14 +625,14 @@ pub fn attach_active_dialog(
                     .children((
                         TextBox::new()
                             .grid_column(0)
-                            .placeholder_text("Paste path to .exe, .lnk, or install folder...")
+                            .placeholder_text(tr_key(lang, "target.ph"))
                             .text(&app.target_state.path_draft)
                             .on_text_changed(context.callback(|s: Rc<str>| {
                                 Message::TargetPathChanged(s.to_string())
                             })),
                         Button::new()
                             .grid_column(1)
-                            .content("Inspect")
+                            .content(tr_key(lang, "target.inspect"))
                             .on_click(context.message(Message::ResolveTargetDraft)),
                     ))
                     .into(),
@@ -471,8 +641,8 @@ pub fn attach_active_dialog(
 
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("Uninstall by Window, File, or Folder")
-                .close_button_text("Close")
+                .title(tr_key(lang, "dlg.target.title"))
+                .close_button_text(tr_key(lang, "common.close"))
                 .content(
                     StackPanel::new()
                         .max_width(492.0)
@@ -486,29 +656,27 @@ pub fn attach_active_dialog(
         ActiveDialog::UninstallWizard => {
             let wiz = &app.wizard;
             let has_protected = wiz.entries.iter().any(|e| e.app.is_protected);
+            let total_kb: u64 = wiz.entries.iter().map(|e| e.app.estimated_size_kb).sum();
 
             let mut queue_rows: Vec<View> = Vec::new();
             for (idx, entry) in wiz.entries.iter().enumerate() {
                 let kind_txt = if entry.force_delete_only {
-                    "Force Delete (SimpleDelete)".to_string()
+                    tr_key(lang, "utype.simpledelete").to_string()
                 } else {
-                    entry.app.uninstaller_kind.display_name().to_string()
+                    entry.app.uninstaller_kind.display_name_i18n(lang).to_string()
                 };
                 let subtitle = if entry.app.is_protected && !wiz.settings.disable_protection {
-                    format!("{kind_txt} • Protected (will be skipped unless protection is disabled)")
+                    format!("{kind_txt} • {}", tr_key(lang, "common.protected"))
                 } else if !entry.uninstall_possible {
-                    format!("{kind_txt} • No uninstaller command found")
+                    format!("{kind_txt} • {}", tr_key(lang, "legend.invalid"))
                 } else {
-                    format!(
-                        "{kind_txt} • {}",
-                        format_kb(entry.app.estimated_size_kb)
-                    )
+                    format!("{kind_txt} • {}", format_kb(entry.app.estimated_size_kb))
                 };
 
                 let quiet_ctrl: View = if entry.quiet_possible {
                     CheckBox::new()
                         .grid_column(1)
-                        .content("Quiet")
+                        .content(tr_key(lang, "wiz.quiet"))
                         .is_checked(entry.is_quiet)
                         .on_is_checked_changed(context.callback(move |v: Option<bool>| {
                             Message::WizardToggleEntryQuiet(idx, v.unwrap_or(false))
@@ -517,7 +685,7 @@ pub fn attach_active_dialog(
                 } else {
                     TextBlock::new()
                         .grid_column(1)
-                        .text("Loud only")
+                        .text(tr_key(lang, "wiz.loud_only"))
                         .font_size(12.0)
                         .foreground(Color::argb(170, 200, 200, 200))
                         .vertical_alignment(VerticalAlignment::Center)
@@ -552,9 +720,10 @@ pub fn attach_active_dialog(
 
             let mut sections: Vec<View> = vec![
                 TextBlock::new()
-                    .text(format!(
-                        "{} application(s) queued for uninstallation:",
-                        wiz.entries.len()
+                    .text(tr_fmt(
+                        lang,
+                        "wiz.queued",
+                        &[&wiz.entries.len().to_string(), &format_kb(total_kb)],
                     ))
                     .font_weight(FontWeight::SEMI_BOLD)
                     .into(),
@@ -574,7 +743,7 @@ pub fn attach_active_dialog(
                             .content(format!(
                                 "{} ({})",
                                 rel.display_name,
-                                rel.uninstaller_kind.display_name()
+                                rel.uninstaller_kind.display_name_i18n(lang)
                             ))
                             .is_checked(*checked)
                             .on_is_checked_changed(context.callback(move |v: Option<bool>| {
@@ -591,7 +760,7 @@ pub fn attach_active_dialog(
                         .content(
                             StackPanel::new().spacing(4.0).children((
                                 TextBlock::new()
-                                    .text("Related programs sharing the same install folder:")
+                                    .text(tr_key(lang, "wiz.related"))
                                     .font_weight(FontWeight::SEMI_BOLD)
                                     .font_size(12.0),
                                 StackPanel::new().spacing(2.0).children(rel_checks),
@@ -616,9 +785,7 @@ pub fn attach_active_dialog(
                         .content(
                             StackPanel::new().spacing(6.0).children((
                                 TextBlock::new()
-                                    .text(format!(
-                                        "Running processes in target folders: {proc_list}"
-                                    ))
+                                    .text(tr_fmt(lang, "wiz.running", &[&proc_list]))
                                     .font_size(12.0)
                                     .text_wrapping(TextWrapping::Wrap),
                                 StackPanel::new()
@@ -626,12 +793,12 @@ pub fn attach_active_dialog(
                                     .spacing(8.0)
                                     .children((
                                         Button::new()
-                                            .content("Kill Running Processes")
+                                            .content(tr_key(lang, "wiz.kill_procs"))
                                             .on_click(context.message(
                                                 Message::WizardKillRunningProcesses,
                                             )),
                                         Button::new()
-                                            .content("Re-check")
+                                            .content(tr_key(lang, "wiz.recheck"))
                                             .on_click(context.message(
                                                 Message::WizardRefreshRunningProcesses,
                                             )),
@@ -644,28 +811,28 @@ pub fn attach_active_dialog(
 
             let mut opts: Vec<View> = vec![
                 CheckBox::new()
-                    .content("Intelligent sort order (loud first, SimpleDelete last)")
+                    .content(tr_key(lang, "wiz.opt_sort"))
                     .is_checked(wiz.settings.intelligent_sorting)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| {
                         Message::WizardToggleIntelligentSort(v.unwrap_or(true))
                     }))
                     .into(),
                 CheckBox::new()
-                    .content("Run compatible uninstallers concurrently (max 4)")
+                    .content(tr_key(lang, "wiz.opt_conc"))
                     .is_checked(wiz.settings.concurrency_enabled)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| {
                         Message::WizardToggleConcurrent(v.unwrap_or(true))
                     }))
                     .into(),
                 CheckBox::new()
-                    .content("Create System Restore point before uninstalling")
+                    .content(tr_key(lang, "wiz.opt_restore"))
                     .is_checked(wiz.settings.restore_points_mode == RestorePointsMode::Always)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| {
                         Message::WizardToggleRestorePoint(v.unwrap_or(false))
                     }))
                     .into(),
                 CheckBox::new()
-                    .content("Simulate / Dry-run (test queue & rules without deleting anything)")
+                    .content(tr_key(lang, "wiz.opt_sim"))
                     .is_checked(wiz.settings.simulate)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| {
                         Message::WizardToggleSimulate(v.unwrap_or(false))
@@ -675,7 +842,7 @@ pub fn attach_active_dialog(
             if has_protected {
                 opts.push(
                     CheckBox::new()
-                        .content("Disable protection check (allow uninstalling Protected apps)")
+                        .content(tr_key(lang, "wiz.opt_prot"))
                         .is_checked(wiz.settings.disable_protection)
                         .on_is_checked_changed(context.callback(|v: Option<bool>| {
                             Message::WizardToggleDisableProtection(v.unwrap_or(false))
@@ -686,16 +853,16 @@ pub fn attach_active_dialog(
             sections.push(StackPanel::new().spacing(2.0).children(opts).into());
 
             let primary_lbl = if wiz.settings.simulate {
-                "Run Simulation"
+                tr_key(lang, "wiz.simulate")
             } else {
-                "Begin Uninstall"
+                tr_key(lang, "wiz.begin")
             };
 
             let dialog = ContentDialog::new()
                 .is_open(true)
-                .title("Uninstall Confirmation Wizard")
+                .title(tr_key(lang, "wiz.title"))
                 .primary_button_text(primary_lbl)
-                .close_button_text("Cancel")
+                .close_button_text(tr_key(lang, "common.cancel"))
                 .default_button(ContentDialogButton::Primary)
                 .content(
                     ScrollViewer::new()
@@ -733,7 +900,11 @@ pub fn attach_active_dialog(
                             Color::argb(30, 148, 163, 184)
                         }
                     };
-                    let mode_tag = if item.is_quiet { "Quiet" } else { "Loud" };
+                    let mode_tag = if item.is_quiet {
+                        tr_key(lang, "wiz.quiet")
+                    } else {
+                        tr_key(lang, "wiz.loud_only")
+                    };
                     let detail = item
                         .error_message
                         .as_deref()
@@ -746,13 +917,17 @@ pub fn attach_active_dialog(
                             .corner_radius(CornerRadius::uniform(4.0))
                             .background(pill_bg)
                             .vertical_alignment(VerticalAlignment::Center)
-                            .content(TextBlock::new().text(item.status.label()).font_size(12.0))
+                            .content(
+                                TextBlock::new()
+                                    .text(item.status.label_i18n(lang))
+                                    .font_size(12.0),
+                            )
                             .into(),
                     ];
                     if item.status == UninstallStatus::Uninstalling {
                         actions_col.push(
                             Button::new()
-                                .content("Skip")
+                                .content(tr_key(lang, "prog.skip"))
                                 .on_click(context.message(Message::SkipUninstallItem(
                                     item.id.clone(),
                                 )))
@@ -760,7 +935,7 @@ pub fn attach_active_dialog(
                         );
                         actions_col.push(
                             Button::new()
-                                .content("Kill")
+                                .content(tr_key(lang, "prog.kill"))
                                 .on_click(context.message(Message::TerminateUninstallItem(
                                     item.id.clone(),
                                 )))
@@ -802,19 +977,22 @@ pub fn attach_active_dialog(
             if !snap.finished {
                 ctrl_bar.push(
                     Button::new()
-                        .content(if snap.paused { "Resume" } else { "Pause" })
+                        .content(tr_key(
+                            lang,
+                            if snap.paused { "prog.resume" } else { "prog.pause" },
+                        ))
                         .on_click(context.message(Message::TogglePauseUninstall))
                         .into(),
                 );
                 ctrl_bar.push(
                     Button::new()
-                        .content("Abort Task")
+                        .content(tr_key(lang, "prog.abort"))
                         .on_click(context.message(Message::AbortUninstall))
                         .into(),
                 );
                 ctrl_bar.push(
                     CheckBox::new()
-                        .content("Sleep PC when finished")
+                        .content(tr_key(lang, "prog.sleep"))
                         .is_checked(app.sleep_when_finished)
                         .on_is_checked_changed(context.callback(|v: Option<bool>| {
                             Message::ToggleSleepWhenFinished(v.unwrap_or(false))
@@ -824,9 +1002,10 @@ pub fn attach_active_dialog(
             } else if snap.failed_count > 0 {
                 ctrl_bar.push(
                     Button::new()
-                        .content(format!(
-                            "Retry {} Failed Item(s) as Loud",
-                            snap.failed_count
+                        .content(tr_fmt(
+                            lang,
+                            "prog.retry_loud",
+                            &[&snap.failed_count.to_string()],
                         ))
                         .on_click(context.message(Message::RetryFailedAsLoud))
                         .into(),
@@ -870,9 +1049,9 @@ pub fn attach_active_dialog(
             );
 
             let title = if app.last_run_was_simulated {
-                "Bulk Uninstall Simulation Progress"
+                tr_key(lang, "prog.title_sim")
             } else {
-                "Bulk Uninstall Progress"
+                tr_key(lang, "prog.title")
             };
 
             let mut dialog = ContentDialog::new()
@@ -886,12 +1065,12 @@ pub fn attach_active_dialog(
                 );
             if snap.finished {
                 dialog = dialog
-                    .primary_button_text("Close & Refresh")
+                    .primary_button_text(tr_key(lang, "prog.close_refresh"))
                     .default_button(ContentDialogButton::Primary)
                     .on_closed(context.callback(|_| Message::CloseProgressDialog));
             } else {
                 dialog = dialog
-                    .close_button_text("Hide")
+                    .close_button_text(tr_key(lang, "prog.hide"))
                     .on_closed(context.callback(|_| Message::CloseDialog));
             }
 
@@ -911,7 +1090,7 @@ pub fn attach_active_dialog(
                 .iter()
                 .enumerate()
                 .map(|(idx, node)| {
-                    let (conf_bg, conf_lbl) = confidence_badge_style(node.level());
+                    let (conf_bg, conf_lbl) = confidence_badge_style(node.level(), lang);
                     let detail = if node.size_kb() > 0 {
                         format!(
                             "{} • {} • {}",
@@ -970,7 +1149,7 @@ pub fn attach_active_dialog(
                                     )),
                                     Button::new()
                                         .grid_column(2)
-                                        .content("Why?")
+                                        .content(tr_key(lang, "leftovers.why"))
                                         .on_click(context.message(Message::InspectJunkNode(idx))),
                                 )),
                         )
@@ -980,11 +1159,14 @@ pub fn attach_active_dialog(
 
             let mut sections: Vec<View> = vec![
                 TextBlock::new()
-                    .text(format!(
-                        "{} leftover(s) found • {} selected ({})",
-                        app.junk_nodes.len(),
-                        sel_count,
-                        format_kb(sel_kb)
+                    .text(tr_fmt(
+                        lang,
+                        "junk.found_sel",
+                        &[
+                            &app.junk_nodes.len().to_string(),
+                            &sel_count.to_string(),
+                            &format_kb(sel_kb),
+                        ],
                     ))
                     .font_weight(FontWeight::SEMI_BOLD)
                     .into(),
@@ -993,25 +1175,25 @@ pub fn attach_active_dialog(
                     .spacing(6.0)
                     .children((
                         Button::new()
-                            .content("VeryGood+")
+                            .content(tr_key(lang, "leftovers.sel_verygood"))
                             .on_click(context.message(Message::SelectJunkMinConfidence(
                                 ConfidenceLevel::VeryGood,
                             ))),
                         Button::new()
-                            .content("Good+")
+                            .content(tr_key(lang, "leftovers.sel_good"))
                             .on_click(context.message(Message::SelectJunkMinConfidence(
                                 ConfidenceLevel::Good,
                             ))),
                         Button::new()
-                            .content("All")
+                            .content(tr_key(lang, "common.all"))
                             .on_click(context.message(Message::SelectAllJunk(true))),
                         Button::new()
-                            .content("None")
+                            .content(tr_key(lang, "common.none"))
                             .on_click(context.message(Message::SelectAllJunk(false))),
                     ))
                     .into(),
                 CheckBox::new()
-                    .content("Move deleted files to Recycle Bin (.reg backup saved automatically)")
+                    .content(tr_key(lang, "leftovers.recycle"))
                     .is_checked(app.junk_move_to_trash)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| {
                         Message::ToggleJunkMoveToTrash(v.unwrap_or(true))
@@ -1053,7 +1235,7 @@ pub fn attach_active_dialog(
             }
 
             let title = if app.junk_title_context.is_empty() {
-                "Leftovers & Junk Review".to_string()
+                tr_key(lang, "junk.title_review").to_string()
             } else {
                 app.junk_title_context.clone()
             };
@@ -1061,9 +1243,9 @@ pub fn attach_active_dialog(
             let dialog = ContentDialog::new()
                 .is_open(true)
                 .title(title)
-                .primary_button_text(format!("Delete Selected ({sel_count})"))
-                .secondary_button_text("Export .reg...")
-                .close_button_text("Keep / Close")
+                .primary_button_text(tr_fmt(lang, "leftovers.delete_sel", &[&sel_count.to_string()]))
+                .secondary_button_text(tr_key(lang, "leftovers.export_reg"))
+                .close_button_text(tr_key(lang, "junk.keep_close"))
                 .default_button(ContentDialogButton::Primary)
                 .content(
                     StackPanel::new()
@@ -1081,28 +1263,33 @@ pub fn attach_active_dialog(
         }
         ActiveDialog::FirstStart => {
             let step = app.first_start_step.min(5);
-            let lang = app.settings.effective_lang();
             let step_titles = [
-                bcu_core::tr(lang, "1/6 — Welcome & Language", "1/6 — Bienvenida e Idioma"),
-                bcu_core::tr(lang, "2/6 — Appearance & Theme", "2/6 — Apariencia y Tema"),
-                bcu_core::tr(lang, "3/6 — Detection Sources", "3/6 — Fuentes de Detección"),
-                bcu_core::tr(lang, "4/6 — Verification & Performance", "4/6 — Verificación y Rendimiento"),
-                bcu_core::tr(lang, "5/6 — Uninstallation & Restore Points", "5/6 — Desinstalación y Respaldos"),
-                bcu_core::tr(lang, "6/6 — Ready to Go!", "6/6 — ¡Listo para usar!"),
+                tr_key(lang, "fs.step1"),
+                tr_key(lang, "fs.step2"),
+                tr_key(lang, "fs.step3"),
+                tr_key(lang, "fs.step4"),
+                tr_key(lang, "fs.step5"),
+                tr_key(lang, "fs.step6"),
             ];
-            let lang_items: Vec<Rc<str>> = bcu_core::BCU_LANGUAGES
+            let lang_items: Vec<Rc<str>> = BCU_LANGUAGES
                 .iter()
-                .map(|(_, l)| Rc::from(*l))
+                .map(|(code, label)| {
+                    if code.is_empty() {
+                        Rc::from(tr_key(lang, "common.system_default"))
+                    } else {
+                        Rc::from(*label)
+                    }
+                })
                 .collect();
-            let lang_idx = bcu_core::BCU_LANGUAGES
+            let lang_idx = BCU_LANGUAGES
                 .iter()
                 .position(|(c, _)| c.eq_ignore_ascii_case(&app.settings.language_code))
                 .unwrap_or(0);
-            let theme_items: Vec<Rc<str>> = bcu_core::ThemePreference::ALL
+            let theme_items: Vec<Rc<str>> = ThemePreference::ALL
                 .iter()
-                .map(|t| Rc::from(t.label(lang)))
+                .map(|t| Rc::from(t.label_i18n(lang)))
                 .collect();
-            let theme_idx = bcu_core::ThemePreference::ALL
+            let theme_idx = ThemePreference::ALL
                 .iter()
                 .position(|&t| t == app.settings.theme)
                 .unwrap_or(0);
@@ -1112,50 +1299,45 @@ pub fn attach_active_dialog(
                     .spacing(10.0)
                     .children((
                         TextBlock::new()
-                            .text(bcu_core::tr(
-                                lang,
-                                "Welcome to Bulk-Uninstaller-RS! Choose your language (System or any of the 23 BCU locales).",
-                                "¡Bienvenido a Bulk-Uninstaller-RS! Elige tu idioma (Sistema o cualquiera de los 23 idiomas de BCU).",
-                            ))
+                            .text(tr_key(lang, "fs.welcome_desc"))
                             .text_wrapping(TextWrapping::Wrap),
                         ComboBox::new()
                             .min_width(280.0)
                             .items_source(lang_items)
                             .selected_index(lang_idx)
                             .on_selection_changed(context.callback(|idx: Option<usize>| {
-                                let code = bcu_core::BCU_LANGUAGES
-                                    .get(idx.unwrap_or(0))
+                                let code = idx
+                                    .and_then(|i| BCU_LANGUAGES.get(i))
                                     .map(|(c, _)| (*c).to_string())
                                     .unwrap_or_default();
-                                Message::UpdateSetting(crate::state::SettingOp::SetLanguageCode(code))
+                                Message::UpdateSetting(SettingOp::SetLanguageCode(code))
                             })),
                     ))
                     .into(),
                 1 => StackPanel::new()
                     .spacing(6.0)
                     .children((
-                        TextBlock::new().text(bcu_core::tr(lang, "Theme:", "Tema:")),
+                        TextBlock::new().text(tr_key(lang, "settings.theme_label")),
                         ComboBox::new()
                             .min_width(260.0)
                             .items_source(theme_items)
                             .selected_index(theme_idx)
                             .on_selection_changed(context.callback(|idx: Option<usize>| {
-                                let chosen = bcu_core::ThemePreference::ALL
-                                    .get(idx.unwrap_or(0))
-                                    .copied()
-                                    .unwrap_or(bcu_core::ThemePreference::System);
-                                Message::UpdateSetting(crate::state::SettingOp::SetTheme(chosen))
+                                let chosen = idx
+                                    .and_then(|i| ThemePreference::ALL.get(i).copied())
+                                    .unwrap_or(ThemePreference::System);
+                                Message::UpdateSetting(SettingOp::SetTheme(chosen))
                             })),
                         CheckBox::new()
-                            .content("Show Disk Footprint Treemap")
+                            .content(tr_key(lang, "menu.view.toggle_treemap"))
                             .is_checked(app.show_treemap)
                             .on_is_checked_changed(context.callback(|_| Message::RunMenuAction("toggle_treemap".to_string()))),
                         CheckBox::new()
-                            .content("Show Color Legend")
+                            .content(tr_key(lang, "sidebar.show_legend"))
                             .is_checked(app.show_legend)
                             .on_is_checked_changed(context.callback(|v: Option<bool>| Message::ToggleLegend(v.unwrap_or(true)))),
                         CheckBox::new()
-                            .content("Colorblind-friendly row & treemap palette")
+                            .content(tr_key(lang, "settings.colorblind"))
                             .is_checked(app.colorblind)
                             .on_is_checked_changed(context.callback(|_| Message::RunMenuAction("toggle_colorblind".to_string()))),
                     ))
@@ -1164,59 +1346,55 @@ pub fn attach_active_dialog(
                     .spacing(6.0)
                     .children((
                         CheckBox::new()
-                            .content("Scan Portable & Program Files directories")
+                            .content(tr_key(lang, "settings.det.drives"))
                             .is_checked(app.settings.discovery.scan_drives)
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ScanDrives(v.unwrap_or(true))))),
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(SettingOp::ScanDrives(v.unwrap_or(true))))),
                         CheckBox::new()
-                            .content("Scan Microsoft Store Apps, Steam, Scoop & Chocolatey")
+                            .content(tr_key(lang, "settings.det.store"))
                             .is_checked(app.settings.discovery.scan_store_apps)
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ScanStoreApps(v.unwrap_or(true))))),
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(SettingOp::ScanStoreApps(v.unwrap_or(true))))),
                         CheckBox::new()
-                            .content("Include Windows Optional Features")
+                            .content(tr_key(lang, "settings.det.winfeat"))
                             .is_checked(app.settings.discovery.scan_win_features)
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ScanWinFeatures(v.unwrap_or(true))))),
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(SettingOp::ScanWinFeatures(v.unwrap_or(true))))),
                     ))
                     .into(),
                 3 => StackPanel::new()
                     .spacing(6.0)
                     .children((
                         CheckBox::new()
-                            .content("Verify Authenticode digital signatures")
+                            .content(tr_key(lang, "settings.det.verify_certs"))
                             .is_checked(app.test_certificates)
                             .on_is_checked_changed(context.callback(|v: Option<bool>| Message::ToggleTestCertificates(v.unwrap_or(true)))),
                         CheckBox::new()
-                            .content("Compute folder sizes when EstimatedSize is missing")
+                            .content(tr_key(lang, "fs.compute_sizes"))
                             .is_checked(app.settings.discovery.compute_sizes)
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ComputeSizes(v.unwrap_or(true))))),
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(SettingOp::ComputeSizes(v.unwrap_or(true))))),
                         CheckBox::new()
-                            .content("Cache verified certificates locally")
+                            .content(tr_key(lang, "settings.misc.cache_certs"))
                             .is_checked(app.settings.discovery.cache_certificates)
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::CacheCerts(v.unwrap_or(true))))),
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(SettingOp::CacheCerts(v.unwrap_or(true))))),
                     ))
                     .into(),
                 4 => StackPanel::new()
                     .spacing(6.0)
                     .children((
                         CheckBox::new()
-                            .content("Create Registry (.reg) backups before leftover removal")
+                            .content(tr_key(lang, "fs.reg_backups"))
                             .is_checked(app.settings.create_reg_backups)
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::CreateRegBackups(v.unwrap_or(true))))),
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(SettingOp::CreateRegBackups(v.unwrap_or(true))))),
                         CheckBox::new()
-                            .content("Move deleted leftovers to Recycle Bin")
+                            .content(tr_key(lang, "leftovers.recycle"))
                             .is_checked(app.junk_move_to_trash)
                             .on_is_checked_changed(context.callback(|v: Option<bool>| Message::ToggleJunkMoveToTrash(v.unwrap_or(true)))),
                         CheckBox::new()
-                            .content("Enable automated quiet NSIS/Inno/MSI uninstalls")
+                            .content(tr_key(lang, "fs.auto_quiet"))
                             .is_checked(app.settings.discovery.quiet_automatization)
-                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::QuietAutomatization(v.unwrap_or(true))))),
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(SettingOp::QuietAutomatization(v.unwrap_or(true))))),
                     ))
                     .into(),
                 _ => TextBlock::new()
-                    .text(bcu_core::tr(
-                        lang,
-                        "All set! You can revisit these options anytime under Settings.",
-                        "¡Todo listo! Puedes modificar estas opciones en cualquier momento desde Configuración.",
-                    ))
+                    .text(tr_key(lang, "fs.done_desc"))
                     .text_wrapping(TextWrapping::Wrap)
                     .into(),
             };
@@ -1231,9 +1409,17 @@ pub fn attach_active_dialog(
             let dialog = ContentDialog::new()
                 .is_open(true)
                 .title(step_titles[step])
-                .primary_button_text(if step < 5 { "Next >" } else { "Finish" })
-                .secondary_button_text(if step > 0 { "< Back" } else { "" })
-                .close_button_text("Skip")
+                .primary_button_text(if step < 5 {
+                    tr_key(lang, "fs.next")
+                } else {
+                    tr_key(lang, "fs.finish")
+                })
+                .secondary_button_text(if step > 0 {
+                    tr_key(lang, "fs.prev")
+                } else {
+                    ""
+                })
+                .close_button_text(tr_key(lang, "fs.skip"))
                 .default_button(ContentDialogButton::Primary)
                 .content(
                     StackPanel::new()

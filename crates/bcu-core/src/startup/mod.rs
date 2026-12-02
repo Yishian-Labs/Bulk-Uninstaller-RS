@@ -41,6 +41,17 @@ pub enum StartupKind {
 }
 
 impl StartupKind {
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::RunRegistry | Self::RunOnceRegistry => "startup.kind.run",
+            Self::StartupFolder => "startup.kind.folder",
+            Self::ScheduledTask => "startup.kind.task",
+            Self::BrowserHelper => "startup.kind.bho",
+            Self::WindowsService => "startup.kind.service",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::RunRegistry => "Registry (Run)",

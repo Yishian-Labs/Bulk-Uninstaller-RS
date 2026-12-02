@@ -51,6 +51,19 @@ pub enum UninstallStatus {
 }
 
 impl UninstallStatus {
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::Waiting => "prog.status.waiting",
+            Self::Uninstalling => "prog.status.uninstalling",
+            Self::Completed => "prog.status.completed",
+            Self::Failed => "prog.status.failed",
+            Self::Skipped => "prog.status.skipped",
+            Self::Protected => "prog.status.protected",
+            Self::Paused => "prog.status.paused",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Waiting => "Waiting",

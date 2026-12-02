@@ -26,6 +26,15 @@ pub enum ThemePreference {
 impl ThemePreference {
     pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
 
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::System => "theme.system",
+            Self::Light => "theme.light",
+            Self::Dark => "theme.dark",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self, lang: UiLang) -> &'static str {
         match (self, lang) {
             (Self::System, UiLang::Es) => "Sistema (predeterminado)",
@@ -57,6 +66,17 @@ impl DoubleClickAction {
         Self::Nothing,
     ];
 
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::OpenProperties => "dclick.properties",
+            Self::Uninstall => "dclick.uninstall",
+            Self::QuietUninstall => "toolbar.quiet",
+            Self::Modify => "toolbar.modify",
+            Self::Nothing => "dclick.do_nothing",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
+
     pub const fn label(self, lang: UiLang) -> &'static str {
         match (self, lang) {
             (Self::OpenProperties, UiLang::Es) => "Abrir propiedades",
@@ -83,6 +103,15 @@ pub enum YesNoAsk {
 
 impl YesNoAsk {
     pub const ALL: [Self; 3] = [Self::Ask, Self::Yes, Self::No];
+
+    pub fn label_i18n(self, lang: &str) -> &'static str {
+        let key = match self {
+            Self::Ask => "common.ask",
+            Self::Yes => "common.yes",
+            Self::No => "common.no",
+        };
+        crate::i18n::tr_key(lang, key)
+    }
 
     pub const fn label(self, lang: UiLang) -> &'static str {
         match (self, lang) {
@@ -146,10 +175,19 @@ pub fn resolve_effective_ui_lang(code: &str) -> UiLang {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedWindowPlacement {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub maximized: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
-    // 1. General
+    // 1. General & Filtering
     /// Empty string `""` = System default, otherwise BCU culture code (`"en"`, `"es"`, `"de"`, etc.).
     #[serde(alias = "language")]
     pub language_code: String,
@@ -158,10 +196,15 @@ pub struct AppSettings {
     pub auto_load_default_list: bool,
     pub first_start_completed: bool,
     pub single_instance: bool,
+    pub show_tweaks: bool,
 
     // 2. Interface / Appearance
     pub theme: ThemePreference,
     pub colorblind: bool,
+    pub dpi_aware: bool,
+    pub feedback_nag_never_show: bool,
+    pub send_statistics: bool,
+    pub window_placement: Option<SavedWindowPlacement>,
     pub use_checkboxes: bool,
     pub use_groups: bool,
     pub double_click_action: DoubleClickAction,
@@ -223,8 +266,13 @@ impl Default for AppSettings {
             auto_load_default_list: true,
             first_start_completed: false,
             single_instance: true,
+            show_tweaks: true,
             theme: ThemePreference::System,
             colorblind: false,
+            dpi_aware: true,
+            feedback_nag_never_show: false,
+            send_statistics: false,
+            window_placement: None,
             use_checkboxes: false,
             use_groups: true,
             double_click_action: DoubleClickAction::OpenProperties,
@@ -272,6 +320,24 @@ impl Default for AppSettings {
 impl AppSettings {
     pub fn effective_lang(&self) -> UiLang {
         resolve_effective_ui_lang(&self.language_code)
+    }
+
+    pub fn effective_lang_code(&self) -> &'static str {
+        crate::i18n::resolve_effective_language_code(&self.language_code)
+    }
+
+    pub fn default_bcul_path() -> PathBuf {
+        if Self::is_portable_mode() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    return dir.join("Default.bcul");
+                }
+            }
+        }
+        Self::settings_path()
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("Default.bcul")
     }
 
     pub fn is_portable_mode() -> bool {

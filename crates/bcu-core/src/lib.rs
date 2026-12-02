@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod config;
 pub mod discovery;
+pub mod i18n;
 pub mod junk;
 pub mod lists;
 pub mod metadata;
@@ -13,19 +14,20 @@ pub mod treemap;
 pub mod uninstaller;
 pub mod win32;
 
-pub use cache::CertificateCache;
+pub use cache::{AppInfoCache, CertificateCache};
 pub use config::{
-    system_prefers_dark_mode, tr, AppSettings, DoubleClickAction, ThemePreference, UiLang,
-    YesNoAsk, BCU_LANGUAGES,
+    system_prefers_dark_mode, tr, AppSettings, DoubleClickAction, SavedWindowPlacement,
+    ThemePreference, UiLang, YesNoAsk, BCU_LANGUAGES,
 };
 pub use discovery::{
     discover_installed_apps, discover_installed_apps_progressive,
     discover_installed_apps_with_startups,
 };
+pub use i18n::{resolve_effective_language_code, resolve_system_language_code, tr_fmt, tr_key};
 pub use lists::{
-    export_batch_script, export_store_ps1, format_clipboard_template, sort_app_indices, AppField,
-    BasicFilterState, ComparisonMethod, Filter, FilterCondition, FilterPreset, RowCategoryColor,
-    SortColumn, UninstallList,
+    export_apps_xml, export_batch_script, export_store_ps1, format_clipboard_template,
+    sort_app_indices, AppField, BasicFilterState, ComparisonMethod, Filter, FilterCondition,
+    FilterPreset, RowCategoryColor, SortColumn, UninstallList,
 };
 pub use model::{
     format_kb, AppEntry, CertificateInfo, CertificateStatus, ConfidenceLevel, DiscoveryConfig,

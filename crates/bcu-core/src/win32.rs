@@ -1540,3 +1540,99 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
         None
     }
 }
+
+/// Renames an existing Windows registry key (`HKCU\...` or `HKLM\...`) to `new_key_name`
+/// under the same parent key. Returns the new full registry path on success.
+pub fn rename_registry_key_full(full_reg_path: &str, new_key_name: &str) -> Result<String, String> {
+    let trimmed_new = new_key_name.trim();
+    if trimmed_new.is_empty()
+        || trimmed_new.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
+    {
+        return Err("New registry key name is empty or contains invalid characters.".to_string());
+    }
+    let normalized = full_reg_path.trim().trim_end_matches('\\');
+    let Some((parent, old_leaf)) = normalized.rsplit_once('\\') else {
+        return Err("Registry path has no parent key.".to_string());
+    };
+    if old_leaf.eq_ignore_ascii_case(trimmed_new) {
+        return Ok(normalized.to_string());
+    }
+    let dst = format!("{parent}\\{trimmed_new}");
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let copy = std::process::Command::new("reg")
+        .args(["copy", normalized, &dst, "/s", "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed launching reg.exe: {e}"))?;
+    if !copy.status.success() {
+        let stderr = String::from_utf8_lossy(&copy.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            format!("reg copy exited with status {}", copy.status)
+        } else {
+            stderr
+        });
+    }
+
+    let del = std::process::Command::new("reg")
+        .args(["delete", normalized, "/f"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Copied key to {dst}, but failed removing old key: {e}"))?;
+    if !del.status.success() {
+        let stderr = String::from_utf8_lossy(&del.stderr).trim().to_string();
+        return Err(format!(
+            "Copied key to {dst}, but failed deleting original key: {stderr}"
+        ));
+    }
+    Ok(dst)
+}
+
+/// Takes NTFS ownership of a file or directory and grants Administrators full control.
+pub fn take_ownership(path: &Path) -> Result<String, String> {
+    if !path.exists() {
+        return Err(format!("Path does not exist: {}", path.display()));
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let p_str = path.to_string_lossy().to_string();
+    let is_dir = path.is_dir();
+
+    let mut take_args = vec!["/F", &p_str];
+    if is_dir {
+        take_args.extend(["/R", "/D", "Y"]);
+    }
+    let take = std::process::Command::new("takeown")
+        .args(&take_args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed launching takeown.exe: {e}"))?;
+
+    let mut icacls_args = vec![p_str.as_str(), "/grant", "*S-1-5-32-544:F"];
+    if is_dir {
+        icacls_args.extend(["/T", "/C"]);
+    }
+    let acl = std::process::Command::new("icacls")
+        .args(&icacls_args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Failed launching icacls.exe: {e}"))?;
+
+    if take.status.success() && acl.status.success() {
+        Ok(format!("Ownership & full control granted: {}", path.display()))
+    } else {
+        let err = format!(
+            "{} {}",
+            String::from_utf8_lossy(&take.stderr).trim(),
+            String::from_utf8_lossy(&acl.stderr).trim()
+        )
+        .trim()
+        .to_string();
+        Err(if err.is_empty() {
+            "Take ownership requires administrator privileges for protected system paths.".to_string()
+        } else {
+            err
+        })
+    }
+}
