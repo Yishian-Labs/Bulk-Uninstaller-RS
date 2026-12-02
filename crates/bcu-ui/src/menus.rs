@@ -74,10 +74,6 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
             "toggle_colorblind",
             if app.colorblind { "✓ Colorblind palette" } else { "Colorblind palette" },
         ),
-        MenuItem::item(
-            "toggle_mica",
-            if app.use_mica { "✓ Mica window backdrop" } else { "Mica window backdrop" },
-        ),
     ]);
 
     let filters_menu = make_menu(vec![
@@ -198,12 +194,15 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
         MenuItem::separator("t_sep0"),
         MenuItem::item("tool_startup", "Open Startup Manager"),
         MenuItem::item("tool_services", "Open Windows Services"),
+        MenuItem::item("tool_tasks", "Open Scheduled Tasks"),
+        MenuItem::item("tool_bho", "Open Browser Extensions"),
         MenuItem::item("tool_leftovers", "Clean up \"Program Files\" folders..."),
         MenuItem::separator("t_sep1"),
         MenuItem::item("tool_cleanmgr", "Start Disk Cleanup (cleanmgr)"),
         MenuItem::item("tool_appwiz", "Open \"Programs and Features\""),
         MenuItem::item("tool_rstrui", "Open \"System Recovery\""),
         MenuItem::separator("t_sep2"),
+        MenuItem::item("first_start", "Setup Wizard..."),
         MenuItem::item("tool_settings", "Settings"),
     ]);
 
@@ -340,6 +339,14 @@ pub fn build_command_bar(app: &BulkUninstallerApp, context: &mut ViewContext<Bul
                 .label("Open Windows Services")
                 .icon(Icon::font("\u{E90F}"))
                 .on_click(context.message(Message::RunMenuAction("tool_services".to_string()))),
+            AppBarButton::new()
+                .label("Open Scheduled Tasks")
+                .icon(Icon::font("\u{E823}"))
+                .on_click(context.message(Message::RunMenuAction("tool_tasks".to_string()))),
+            AppBarButton::new()
+                .label("Open Browser Extensions")
+                .icon(Icon::font("\u{E774}"))
+                .on_click(context.message(Message::RunMenuAction("tool_bho".to_string()))),
             AppBarButton::new()
                 .label("Leftover Cleaner")
                 .icon(Icon::font("\u{EA99}"))

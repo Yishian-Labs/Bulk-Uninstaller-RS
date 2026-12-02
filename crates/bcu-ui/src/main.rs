@@ -3,18 +3,20 @@
 mod dialogs;
 mod leftovers_page;
 mod menus;
+mod settings_page;
 mod sidebar;
 mod startup_page;
 mod state;
 mod table_view;
 mod wheel_hook;
 
-use bcu_core::format_kb;
+use bcu_core::{format_kb, AppSettings, UninstallList};
 use dialogs::attach_active_dialog;
 use leftovers_page::build_leftovers_page;
 use menus::{build_command_bar, build_menu_bar};
+use settings_page::build_settings_page;
 use sidebar::build_right_sidebar;
-use startup_page::{build_services_page, build_startup_page};
+use startup_page::{build_bho_page, build_services_page, build_startup_page, build_tasks_page};
 use state::{BulkUninstallerApp, Message, NavSection};
 use std::rc::Rc;
 use table_view::build_table_and_treemap;
@@ -27,6 +29,18 @@ impl Component for BulkUninstallerApp {
     fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
         wheel_hook::install_ctrl_wheel_hook(context.sender());
         let mut app = Self::new(true);
+        if let Some(bcul_arg) = std::env::args()
+            .skip(1)
+            .find(|a| a.to_ascii_lowercase().ends_with(".bcul"))
+        {
+            if let Ok(xml) = std::fs::read_to_string(&bcul_arg) {
+                if let Some(parsed) = UninstallList::from_bcul_xml(&xml) {
+                    app.advanced_list = parsed;
+                    app.advanced_mode = true;
+                    app.status_note = format!("Loaded filter list: {bcul_arg}");
+                }
+            }
+        }
         app.trigger_scan(context);
         app
     }
@@ -53,11 +67,10 @@ impl Component for BulkUninstallerApp {
             NavSection::Applications => self.view_applications_page(context),
             NavSection::Startup => build_startup_page(self, context),
             NavSection::Services => build_services_page(self, context),
+            NavSection::ScheduledTasks => build_tasks_page(self, context),
+            NavSection::BrowserHelpers => build_bho_page(self, context),
             NavSection::Leftovers => build_leftovers_page(self, context),
-            NavSection::Settings => self.view_placeholder_page(
-                "Settings & Detection",
-                "Phase 5: Full BCU 7-tab settings panel, portable mode, and optional ratings/telemetry preferences.",
-            ),
+            NavSection::Settings => build_settings_page(self, context),
         };
 
         let nav = NavigationView::new()
@@ -81,6 +94,16 @@ impl Component for BulkUninstallerApp {
                     .content("Windows Services")
                     .icon(Icon::font("\u{E90F}"))
                     .is_selected(self.section == NavSection::Services),
+                NavigationViewItem::new()
+                    .tag(NavSection::ScheduledTasks.tag())
+                    .content("Scheduled Tasks")
+                    .icon(Icon::font("\u{E823}"))
+                    .is_selected(self.section == NavSection::ScheduledTasks),
+                NavigationViewItem::new()
+                    .tag(NavSection::BrowserHelpers.tag())
+                    .content("Browser Extensions")
+                    .icon(Icon::font("\u{E774}"))
+                    .is_selected(self.section == NavSection::BrowserHelpers),
                 NavigationViewItem::new()
                     .tag(NavSection::Leftovers.tag())
                     .content("Leftover Cleaner")
@@ -116,26 +139,6 @@ impl Component for BulkUninstallerApp {
 }
 
 impl BulkUninstallerApp {
-    fn view_placeholder_page(&self, title: &str, subtitle: &str) -> View {
-        Border::new()
-            .margin(Thickness::new(20.0, 16.0, 20.0, 20.0))
-            .padding(Thickness::new(20.0, 20.0, 20.0, 20.0))
-            .background(ThemeBrush::CardBackground)
-            .border_brush(ThemeBrush::CardStroke)
-            .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
-            .corner_radius(CornerRadius::new(8.0, 8.0, 8.0, 8.0))
-            .content(
-                StackPanel::new().spacing(8.0).children((
-                    TextBlock::new()
-                        .text(title)
-                        .font_size(20.0)
-                        .font_weight(FontWeight::SEMI_BOLD),
-                    TextBlock::new().text(subtitle).text_wrapping(TextWrapping::Wrap),
-                )),
-            )
-            .into()
-    }
-
     fn view_applications_page(&self, context: &mut ViewContext<Self>) -> View {
         let mut main_rows = Vec::new();
         let mut main_children: Vec<View> = Vec::new();
@@ -218,7 +221,35 @@ impl BulkUninstallerApp {
     }
 }
 
+fn acquire_single_instance_guard() -> Option<windows_sys::Win32::Foundation::HANDLE> {
+    let (settings, _) = AppSettings::load_or_default();
+    if !settings.single_instance {
+        return None;
+    }
+    let name: Vec<u16> = "Local\\BCU-RS-singleinstance\0".encode_utf16().collect();
+    let h = unsafe {
+        windows_sys::Win32::System::Threading::CreateMutexW(
+            std::ptr::null(),
+            1,
+            name.as_ptr(),
+        )
+    };
+    if !h.is_null() {
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        if err == windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(h);
+            }
+            eprintln!("Bulk-Uninstaller-RS is already running (single-instance lock active).");
+            std::process::exit(0);
+        }
+    }
+    Some(h)
+}
+
 fn main() {
+    let _instance_guard = acquire_single_instance_guard();
+
     let worker_threads = std::thread::available_parallelism()
         .map(|n| n.get().saturating_sub(2).clamp(4, 12))
         .unwrap_or(6);

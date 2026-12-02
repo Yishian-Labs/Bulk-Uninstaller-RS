@@ -110,8 +110,11 @@ pub fn build_table_and_treemap(
             move |idx| {
                 let item = &snap[idx];
                 let is_selected = selected_ids.contains(&item.id);
-                let bg: Brush = if is_selected {
-                    Color::argb(92, 30, 144, 255).into()
+                let (bg, accent): (Brush, Brush) = if is_selected {
+                    (
+                        Color::argb(105, 30, 144, 255).into(),
+                        Color::argb(255, 59, 130, 246).into(),
+                    )
                 } else {
                     let cat = RowCategoryColor::classify(
                         item,
@@ -119,9 +122,15 @@ pub fn build_table_and_treemap(
                         test_invalid,
                         test_certificates,
                     );
-                    match cat.argb(colorblind, 72) {
-                        Some((a, r, g, b)) => Color::argb(a, r, g, b).into(),
-                        None => ThemeBrush::CardBackground.into(),
+                    match cat.dark_row_fill_and_accent(colorblind) {
+                        Some(((ba, br, bg_c, bb), (aa, ar, ag, ab))) => (
+                            Color::argb(ba, br, bg_c, bb).into(),
+                            Color::argb(aa, ar, ag, ab).into(),
+                        ),
+                        None => (
+                            ThemeBrush::CardBackground.into(),
+                            Color::argb(0, 0, 0, 0).into(),
+                        ),
                     }
                 };
 
@@ -194,10 +203,11 @@ pub fn build_table_and_treemap(
                 Border::new()
                     .width(total_table_w)
                     .height(32.0)
-                    .padding(Thickness::new(10.0, 4.0, 10.0, 4.0))
+                    .margin(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                    .padding(Thickness::new(8.0, 4.0, 10.0, 4.0))
                     .background(bg)
-                    .border_brush(ThemeBrush::CardStroke)
-                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                    .border_brush(accent)
+                    .border_thickness(Thickness::new(4.0, 0.0, 0.0, 0.0))
                     .on_pointer_pressed(move |ev: PointerEventInfo| {
                         if ev.is_left_button_pressed {
                             let _ = s_click.send(Message::SelectApp {
@@ -296,7 +306,10 @@ fn build_color_legend(
     let swatches: Vec<View> = items
         .into_iter()
         .map(|(label, cat)| {
-            let (a, r, g, b) = cat.argb(app.colorblind, 220).unwrap_or((220, 128, 128, 128));
+            let (a, r, g, b) = cat
+                .dark_row_fill_and_accent(app.colorblind)
+                .map(|(_, acc)| acc)
+                .unwrap_or((220, 128, 128, 128));
             StackPanel::new()
                 .orientation(Orientation::Horizontal)
                 .vertical_alignment(VerticalAlignment::Center)

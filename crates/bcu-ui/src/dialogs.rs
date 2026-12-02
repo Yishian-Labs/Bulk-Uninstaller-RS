@@ -1079,5 +1079,146 @@ pub fn attach_active_dialog(
 
             root.content_dialog(dialog)
         }
+        ActiveDialog::FirstStart => {
+            let step = app.first_start_step.min(5);
+            let lang = app.settings.language;
+            let step_titles = [
+                bcu_core::tr(lang, "1/6 — Welcome & Language", "1/6 — Bienvenida e Idioma"),
+                bcu_core::tr(lang, "2/6 — Appearance & Layout", "2/6 — Apariencia y Diseño"),
+                bcu_core::tr(lang, "3/6 — Detection Sources", "3/6 — Fuentes de Detección"),
+                bcu_core::tr(lang, "4/6 — Verification & Performance", "4/6 — Verificación y Rendimiento"),
+                bcu_core::tr(lang, "5/6 — Uninstallation & Restore Points", "5/6 — Desinstalación y Respaldos"),
+                bcu_core::tr(lang, "6/6 — Ready to Go!", "6/6 — ¡Listo para usar!"),
+            ];
+            let body: View = match step {
+                0 => StackPanel::new()
+                    .spacing(10.0)
+                    .children((
+                        TextBlock::new()
+                            .text(bcu_core::tr(
+                                lang,
+                                "Welcome to Bulk-Uninstaller-RS! Configure your language and basic preferences.",
+                                "¡Bienvenido a Bulk-Uninstaller-RS! Elige tu idioma y preferencias iniciales.",
+                            ))
+                            .text_wrapping(TextWrapping::Wrap),
+                        StackPanel::new()
+                            .orientation(Orientation::Horizontal)
+                            .spacing(8.0)
+                            .children((
+                                Button::new()
+                                    .content(if lang == bcu_core::UiLang::En { "✓ English" } else { "English" })
+                                    .on_click(context.message(Message::UpdateSetting(crate::state::SettingOp::SetLanguage(bcu_core::UiLang::En)))),
+                                Button::new()
+                                    .content(if lang == bcu_core::UiLang::Es { "✓ Español" } else { "Español" })
+                                    .on_click(context.message(Message::UpdateSetting(crate::state::SettingOp::SetLanguage(bcu_core::UiLang::Es)))),
+                            )),
+                    ))
+                    .into(),
+                1 => StackPanel::new()
+                    .spacing(6.0)
+                    .children((
+                        CheckBox::new()
+                            .content("Show Disk Footprint Treemap")
+                            .is_checked(app.show_treemap)
+                            .on_is_checked_changed(context.callback(|_| Message::RunMenuAction("toggle_treemap".to_string()))),
+                        CheckBox::new()
+                            .content("Show Color Legend")
+                            .is_checked(app.show_legend)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::ToggleLegend(v.unwrap_or(true)))),
+                        CheckBox::new()
+                            .content("Colorblind-friendly row & treemap palette")
+                            .is_checked(app.colorblind)
+                            .on_is_checked_changed(context.callback(|_| Message::RunMenuAction("toggle_colorblind".to_string()))),
+                    ))
+                    .into(),
+                2 => StackPanel::new()
+                    .spacing(6.0)
+                    .children((
+                        CheckBox::new()
+                            .content("Scan Portable & Program Files directories")
+                            .is_checked(app.settings.discovery.scan_drives)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ScanDrives(v.unwrap_or(true))))),
+                        CheckBox::new()
+                            .content("Scan Microsoft Store Apps, Steam, Scoop & Chocolatey")
+                            .is_checked(app.settings.discovery.scan_store_apps)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ScanStoreApps(v.unwrap_or(true))))),
+                        CheckBox::new()
+                            .content("Include Windows Optional Features")
+                            .is_checked(app.settings.discovery.scan_win_features)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ScanWinFeatures(v.unwrap_or(true))))),
+                    ))
+                    .into(),
+                3 => StackPanel::new()
+                    .spacing(6.0)
+                    .children((
+                        CheckBox::new()
+                            .content("Verify Authenticode digital signatures")
+                            .is_checked(app.test_certificates)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::ToggleTestCertificates(v.unwrap_or(true)))),
+                        CheckBox::new()
+                            .content("Compute folder sizes when EstimatedSize is missing")
+                            .is_checked(app.settings.discovery.compute_sizes)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::ComputeSizes(v.unwrap_or(true))))),
+                        CheckBox::new()
+                            .content("Cache verified certificates locally")
+                            .is_checked(app.settings.discovery.cache_certificates)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::CacheCerts(v.unwrap_or(true))))),
+                    ))
+                    .into(),
+                4 => StackPanel::new()
+                    .spacing(6.0)
+                    .children((
+                        CheckBox::new()
+                            .content("Create Registry (.reg) backups before leftover removal")
+                            .is_checked(app.settings.create_reg_backups)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::CreateRegBackups(v.unwrap_or(true))))),
+                        CheckBox::new()
+                            .content("Move deleted leftovers to Recycle Bin")
+                            .is_checked(app.junk_move_to_trash)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::ToggleJunkMoveToTrash(v.unwrap_or(true)))),
+                        CheckBox::new()
+                            .content("Enable automated quiet NSIS/Inno/MSI uninstalls")
+                            .is_checked(app.settings.discovery.quiet_automatization)
+                            .on_is_checked_changed(context.callback(|v: Option<bool>| Message::UpdateSetting(crate::state::SettingOp::QuietAutomatization(v.unwrap_or(true))))),
+                    ))
+                    .into(),
+                _ => TextBlock::new()
+                    .text(bcu_core::tr(
+                        lang,
+                        "All set! You can revisit these options anytime under Settings.",
+                        "¡Todo listo! Puedes modificar estas opciones en cualquier momento desde Configuración.",
+                    ))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .into(),
+            };
+
+            let prev_msg = Message::FirstStartStep(step.saturating_sub(1));
+            let next_msg = if step < 5 {
+                Message::FirstStartStep(step + 1)
+            } else {
+                Message::FinishFirstStart
+            };
+
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(step_titles[step])
+                .primary_button_text(if step < 5 { "Next >" } else { "Finish" })
+                .secondary_button_text(if step > 0 { "< Back" } else { "" })
+                .close_button_text("Skip")
+                .default_button(ContentDialogButton::Primary)
+                .content(
+                    StackPanel::new()
+                        .min_width(440.0)
+                        .spacing(10.0)
+                        .children((body,)),
+                )
+                .on_closed(context.callback(move |res: ContentDialogResult| match res {
+                    ContentDialogResult::Primary => next_msg.clone(),
+                    ContentDialogResult::Secondary => prev_msg.clone(),
+                    _ => Message::FinishFirstStart,
+                }));
+
+            root.content_dialog(dialog)
+        }
     }
 }

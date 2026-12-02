@@ -4,16 +4,19 @@ use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
     discover_installed_apps_progressive, export_batch_script, export_store_ps1,
     format_clipboard_template, format_kb, sort_app_indices, win32, AppEntry, AppField,
-    BasicFilterState, ComparisonMethod, ConfidenceLevel, DiscoveryConfig, Filter, FilterCondition,
-    FilterPreset, RowCategoryColor, SortColumn, TreemapRect, UninstallList, UninstallerType,
+    AppSettings, BasicFilterState, CertificateCache, ComparisonMethod, ConfidenceLevel,
+    DiscoveryConfig, Filter, FilterCondition, FilterPreset, RowCategoryColor, SortColumn,
+    TreemapRect, UiLang, UninstallList, UninstallerType,
 };
 use bcu_core::junk::{
     delete_junk_nodes, export_junk_reg_backup, JunkCleanupReport, JunkManager, JunkNode,
 };
 use bcu_core::startup::{
-    assign_startup_entries, delete_startup_entry, discover_all_startups, discover_fast_startups,
-    discover_scheduled_tasks, open_startup_location, set_startup_enabled, toggle_service_state,
-    StartupEntryItem, StartupKind,
+    assign_startup_entries, backup_startup_entry, delete_startup_entry, discover_all_startups,
+    discover_fast_startups, discover_scheduled_tasks, move_startup_to_registry,
+    open_startup_exe_location, open_startup_link_location, open_startup_location,
+    run_startup_command, set_startup_all_users, set_startup_enabled, sort_startup_items,
+    toggle_service_state, StartupEntryItem, StartupKind, StartupSortColumn,
 };
 use bcu_core::uninstaller::{
     capture_window_under_cursor, find_related_entries, find_running_processes_for_apps,
@@ -38,6 +41,8 @@ pub enum NavSection {
     Applications,
     Startup,
     Services,
+    ScheduledTasks,
+    BrowserHelpers,
     Leftovers,
     Settings,
 }
@@ -48,6 +53,8 @@ impl NavSection {
             Self::Applications => "apps",
             Self::Startup => "startup",
             Self::Services => "services",
+            Self::ScheduledTasks => "tasks",
+            Self::BrowserHelpers => "bho",
             Self::Leftovers => "leftovers",
             Self::Settings => "settings",
         }
@@ -57,6 +64,8 @@ impl NavSection {
         match tag {
             "startup" => Self::Startup,
             "services" => Self::Services,
+            "tasks" => Self::ScheduledTasks,
+            "bho" => Self::BrowserHelpers,
             "leftovers" => Self::Leftovers,
             "settings" => Self::Settings,
             _ => Self::Applications,
@@ -75,31 +84,88 @@ pub enum ActiveDialog {
     UninstallWizard,
     UninstallProgress,
     JunkReview,
+    FirstStart,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum StartupKindFilter {
     #[default]
     All,
-    RunAndFolders,
-    ScheduledTasks,
-    BrowserHelpers,
+    RunKeys,
+    Folders,
 }
 
 impl StartupKindFilter {
     pub fn matches(self, kind: StartupKind) -> bool {
+        let is_normal = matches!(
+            kind,
+            StartupKind::RunRegistry | StartupKind::RunOnceRegistry | StartupKind::StartupFolder
+        );
+        if !is_normal {
+            return false;
+        }
         match self {
-            Self::All => kind != StartupKind::WindowsService,
-            Self::RunAndFolders => matches!(
+            Self::All => true,
+            Self::RunKeys => matches!(
                 kind,
-                StartupKind::RunRegistry
-                    | StartupKind::RunOnceRegistry
-                    | StartupKind::StartupFolder
+                StartupKind::RunRegistry | StartupKind::RunOnceRegistry
             ),
-            Self::ScheduledTasks => kind == StartupKind::ScheduledTask,
-            Self::BrowserHelpers => kind == StartupKind::BrowserHelper,
+            Self::Folders => kind == StartupKind::StartupFolder,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaskStateFilter {
+    #[default]
+    All,
+    Enabled,
+    Disabled,
+}
+
+impl TaskStateFilter {
+    pub fn matches(self, disabled: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Enabled => !disabled,
+            Self::Disabled => disabled,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SettingOp {
+    SetLanguage(UiLang),
+    ConfirmUninstall(bool),
+    SingleInstance(bool),
+    ScanRegistry(bool),
+    ScanDrives(bool),
+    ScanPredefined(bool),
+    ScanChocolatey(bool),
+    ScanScoop(bool),
+    ScanSteam(bool),
+    ScanStoreApps(bool),
+    ScanOculus(bool),
+    ScanWinFeatures(bool),
+    ScanWinUpdates(bool),
+    ScanWinGet(bool),
+    FoldersAutoDetect(bool),
+    FoldersRemovable(bool),
+    ComputeSizes(bool),
+    ExtractIcons(bool),
+    CacheCerts(bool),
+    QuietAutomatization(bool),
+    QuietKillStuck(bool),
+    PreferQuietDefault(bool),
+    MaxConcurrent(usize),
+    OneLoudLimit(bool),
+    RestoreMode(RestorePointsMode),
+    AutoJunkScan(bool),
+    JunkMinConf(ConfidenceLevel),
+    CreateRegBackups(bool),
+    LocalRatings(bool),
+    ClearCertCache,
+    ResetDefaults,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -243,7 +309,7 @@ pub enum Message {
     RetryFailedAsLoud,
     CloseProgressDialog,
 
-    // Phase 4: Startup Manager & Windows Services
+    // Phase 4: Startup Manager, Windows Services, Scheduled Tasks & BHOs
     RefreshStartups,
     StartupScanCompleted(Vec<StartupEntryItem>, Vec<(String, bool)>),
     ScheduledTasksCompleted(Vec<StartupEntryItem>, Vec<(String, bool)>),
@@ -251,10 +317,25 @@ pub enum Message {
     StartupKindFilterChanged(StartupKindFilter),
     ServiceSearchChanged(String),
     ServiceFilterChanged(ServiceFilter),
+    TaskSearchChanged(String),
+    TaskFilterChanged(TaskStateFilter),
+    BhoSearchChanged(String),
+    BhoFilterChanged(TaskStateFilter),
+    SortStartupBy(StartupSortColumn),
+    ToggleShowProtectedStartups(bool),
+    SelectStartup(String),
+    StartupContextAction { id: String, action: String },
     ToggleStartupEnabled(String),
     ToggleServiceRunning { service_name: String, start: bool },
     OpenStartupLoc(String),
     DeleteStartupEntry(String),
+
+    // Phase 5: Settings, Setup Wizard & i18n
+    SettingsTabChanged(usize),
+    UpdateSetting(SettingOp),
+    OpenFirstStartWizard,
+    FirstStartStep(usize),
+    FinishFirstStart,
 
     // Phase 4: Junk & Leftover Cleaner
     ScanOrphanLeftovers,
@@ -339,11 +420,22 @@ pub struct BulkUninstallerApp {
     pub startup_kind_filter: StartupKindFilter,
     pub service_search: String,
     pub service_filter: ServiceFilter,
+    pub task_search: String,
+    pub task_filter: TaskStateFilter,
+    pub bho_search: String,
+    pub bho_filter: TaskStateFilter,
+    pub startup_sort_col: StartupSortColumn,
+    pub startup_sort_asc: bool,
+    pub show_protected_startups: bool,
     pub startup_selected_id: Option<String>,
     pub startup_entries_snapshot: Rc<Vec<StartupEntryItem>>,
     pub startup_snapshot_rev: u64,
     pub service_entries_snapshot: Rc<Vec<StartupEntryItem>>,
     pub service_snapshot_rev: u64,
+    pub task_entries_snapshot: Rc<Vec<StartupEntryItem>>,
+    pub task_snapshot_rev: u64,
+    pub bho_entries_snapshot: Rc<Vec<StartupEntryItem>>,
+    pub bho_snapshot_rev: u64,
 
     pub junk_nodes: Vec<JunkNode>,
     pub junk_nodes_snapshot: Rc<Vec<(usize, JunkNode)>>,
@@ -353,6 +445,11 @@ pub struct BulkUninstallerApp {
     pub junk_selected_detail_idx: Option<usize>,
     pub junk_last_report: Option<JunkCleanupReport>,
     pub junk_title_context: String,
+
+    // Phase 5: Settings & Setup Wizard
+    pub settings: AppSettings,
+    pub settings_tab: usize,
+    pub first_start_step: usize,
 
     pub status_note: String,
     pub window_size: WindowSize,
@@ -369,6 +466,7 @@ pub struct BulkUninstallerApp {
 
 impl BulkUninstallerApp {
     pub fn new(apps_init: bool) -> Self {
+        let (settings, settings_existed) = AppSettings::load_or_default();
         let table_scroll_ref = ElementRef::<ScrollView>::new();
         let table_hdr_h_scroll_ref = ElementRef::<ScrollView>::new();
         let table_scroll_metrics = Rc::new(Cell::new(ScrollViewMetrics::default()));
@@ -395,22 +493,31 @@ impl BulkUninstallerApp {
             primary_selected_id: None,
             sort_col: SortColumn::Name,
             sort_asc: true,
-            basic_filter: BasicFilterState::default(),
-            advanced_mode: false,
+            basic_filter: BasicFilterState {
+                show_win_features: settings.discovery.scan_win_features,
+                show_updates: settings.discovery.scan_win_updates,
+                show_winget: settings.discovery.scan_winget,
+                ..BasicFilterState::default()
+            },
+            advanced_mode: settings.advanced_mode,
             advanced_list: UninstallList::default(),
             quick_bcul_text: String::new(),
-            show_legend: true,
-            show_toolbar: true,
-            show_treemap: true,
-            show_sidebar: true,
-            show_statusbar: true,
-            treemap_log_scale: true,
-            use_checkboxes: false,
-            colorblind: false,
-            highlight_special: true,
-            test_certificates: true,
-            test_invalid: true,
-            dialog: ActiveDialog::None,
+            show_legend: settings.show_legend,
+            show_toolbar: settings.show_toolbar,
+            show_treemap: settings.show_treemap,
+            show_sidebar: settings.show_sidebar,
+            show_statusbar: settings.show_statusbar,
+            treemap_log_scale: settings.treemap_log_scale,
+            use_checkboxes: settings.use_checkboxes,
+            colorblind: settings.colorblind,
+            highlight_special: settings.highlight_special,
+            test_certificates: settings.discovery.test_certificates,
+            test_invalid: settings.test_invalid,
+            dialog: if apps_init && !settings_existed && !settings.first_start_completed {
+                ActiveDialog::FirstStart
+            } else {
+                ActiveDialog::None
+            },
             properties_tab: 0,
             note_draft: String::new(),
             clipboard_template_draft:
@@ -422,7 +529,7 @@ impl BulkUninstallerApp {
             capture_timer: None,
             progress_timer: None,
             last_run_was_simulated: false,
-            sleep_when_finished: false,
+            sleep_when_finished: settings.sleep_when_finished,
             last_uninstalled_apps: Vec::new(),
             startups: Vec::new(),
             startups_loaded: false,
@@ -433,19 +540,33 @@ impl BulkUninstallerApp {
             startup_kind_filter: StartupKindFilter::All,
             service_search: String::new(),
             service_filter: ServiceFilter::All,
+            task_search: String::new(),
+            task_filter: TaskStateFilter::All,
+            bho_search: String::new(),
+            bho_filter: TaskStateFilter::All,
+            startup_sort_col: StartupSortColumn::Name,
+            startup_sort_asc: true,
+            show_protected_startups: settings.show_protected_startups,
             startup_selected_id: None,
             startup_entries_snapshot: Rc::new(Vec::new()),
             startup_snapshot_rev: 1,
             service_entries_snapshot: Rc::new(Vec::new()),
             service_snapshot_rev: 1,
+            task_entries_snapshot: Rc::new(Vec::new()),
+            task_snapshot_rev: 1,
+            bho_entries_snapshot: Rc::new(Vec::new()),
+            bho_snapshot_rev: 1,
             junk_nodes: Vec::new(),
             junk_nodes_snapshot: Rc::new(Vec::new()),
             junk_snapshot_rev: 1,
             junk_scanning: false,
-            junk_move_to_trash: true,
+            junk_move_to_trash: settings.junk_move_to_trash,
             junk_selected_detail_idx: None,
             junk_last_report: None,
             junk_title_context: String::new(),
+            settings,
+            settings_tab: 0,
+            first_start_step: 0,
             status_note: "Scanning Windows applications...".to_string(),
             window_size: WindowSize {
                 width: 1440.0,
@@ -511,13 +632,12 @@ impl BulkUninstallerApp {
     }
 
     pub fn build_discovery_config(&self) -> DiscoveryConfig {
-        DiscoveryConfig {
-            test_certificates: self.test_certificates,
-            scan_win_features: self.basic_filter.show_win_features,
-            scan_win_updates: self.basic_filter.show_updates,
-            scan_winget: self.basic_filter.show_winget,
-            ..DiscoveryConfig::default()
-        }
+        let mut cfg = self.settings.discovery.clone();
+        cfg.test_certificates = self.test_certificates;
+        cfg.scan_win_features = self.basic_filter.show_win_features;
+        cfg.scan_win_updates = self.basic_filter.show_updates;
+        cfg.scan_winget = self.basic_filter.show_winget;
+        cfg
     }
 
     fn set_bg_thread_below_normal() {
@@ -603,51 +723,58 @@ impl BulkUninstallerApp {
         }
     }
 
-    pub fn recompute_startup_snapshots(&mut self) {
-        let sq = self.startup_search.trim().to_ascii_lowercase();
-        let startup_snap: Vec<StartupEntryItem> = self
+    fn filter_and_sort_startups(
+        &self,
+        search: &str,
+        predicate: impl Fn(&StartupEntryItem) -> bool,
+    ) -> Rc<Vec<StartupEntryItem>> {
+        let q = search.trim().to_ascii_lowercase();
+        let mut vec: Vec<StartupEntryItem> = self
             .startups
             .iter()
             .filter(|item| {
-                item.kind != StartupKind::WindowsService
-                    && self.startup_kind_filter.matches(item.kind)
-                    && (sq.is_empty()
-                        || item.program_name.to_ascii_lowercase().contains(&sq)
-                        || item.command.to_ascii_lowercase().contains(&sq)
-                        || item.location_display.to_ascii_lowercase().contains(&sq)
-                        || item
-                            .parent_app_name
-                            .as_deref()
-                            .is_some_and(|p| p.to_ascii_lowercase().contains(&sq)))
-            })
-            .cloned()
-            .collect();
-        self.startup_entries_snapshot = Rc::new(startup_snap);
-        self.startup_snapshot_rev = self.startup_snapshot_rev.wrapping_add(1);
-
-        let vq = self.service_search.trim().to_ascii_lowercase();
-        let svc_snap: Vec<StartupEntryItem> = self
-            .startups
-            .iter()
-            .filter(|item| {
-                self.service_filter.matches(item)
-                    && (vq.is_empty()
-                        || item.program_name.to_ascii_lowercase().contains(&vq)
-                        || item.command.to_ascii_lowercase().contains(&vq)
-                        || item.location_display.to_ascii_lowercase().contains(&vq)
+                (self.show_protected_startups || !item.is_protected)
+                    && predicate(item)
+                    && (q.is_empty()
+                        || item.program_name.to_ascii_lowercase().contains(&q)
+                        || item.publisher.to_ascii_lowercase().contains(&q)
+                        || item.command.to_ascii_lowercase().contains(&q)
+                        || item.location_display.to_ascii_lowercase().contains(&q)
                         || item
                             .service_name
                             .as_deref()
-                            .is_some_and(|s| s.to_ascii_lowercase().contains(&vq))
+                            .is_some_and(|s| s.to_ascii_lowercase().contains(&q))
                         || item
                             .parent_app_name
                             .as_deref()
-                            .is_some_and(|p| p.to_ascii_lowercase().contains(&vq)))
+                            .is_some_and(|p| p.to_ascii_lowercase().contains(&q)))
             })
             .cloned()
             .collect();
-        self.service_entries_snapshot = Rc::new(svc_snap);
+        sort_startup_items(&mut vec, self.startup_sort_col, self.startup_sort_asc);
+        Rc::new(vec)
+    }
+
+    pub fn recompute_startup_snapshots(&mut self) {
+        self.startup_entries_snapshot = self.filter_and_sort_startups(&self.startup_search, |item| {
+            self.startup_kind_filter.matches(item.kind)
+        });
+        self.startup_snapshot_rev = self.startup_snapshot_rev.wrapping_add(1);
+
+        self.service_entries_snapshot = self.filter_and_sort_startups(&self.service_search, |item| {
+            self.service_filter.matches(item)
+        });
         self.service_snapshot_rev = self.service_snapshot_rev.wrapping_add(1);
+
+        self.task_entries_snapshot = self.filter_and_sort_startups(&self.task_search, |item| {
+            item.kind == StartupKind::ScheduledTask && self.task_filter.matches(item.disabled)
+        });
+        self.task_snapshot_rev = self.task_snapshot_rev.wrapping_add(1);
+
+        self.bho_entries_snapshot = self.filter_and_sort_startups(&self.bho_search, |item| {
+            item.kind == StartupKind::BrowserHelper && self.bho_filter.matches(item.disabled)
+        });
+        self.bho_snapshot_rev = self.bho_snapshot_rev.wrapping_add(1);
     }
 
     pub fn recompute_junk_snapshot(&mut self) {
@@ -728,12 +855,12 @@ impl BulkUninstallerApp {
                     TABLE_HOVERED.store(false, Ordering::Relaxed);
                 }
                 match sec {
-                    NavSection::Services => {
+                    NavSection::Startup | NavSection::Services | NavSection::BrowserHelpers => {
                         if !self.startups_loaded && !self.startups_scanning {
                             self.trigger_startup_scan(context);
                         }
                     }
-                    NavSection::Startup => {
+                    NavSection::ScheduledTasks => {
                         if !self.startups_loaded && !self.startups_scanning {
                             self.trigger_startup_scan(context);
                         } else if !self.scheduled_tasks_loaded && !self.scheduled_tasks_scanning {
@@ -1481,6 +1608,130 @@ impl BulkUninstallerApp {
                 self.service_filter = f;
                 self.recompute_startup_snapshots();
             }
+            Message::TaskSearchChanged(s) => {
+                self.task_search = s;
+                self.recompute_startup_snapshots();
+            }
+            Message::TaskFilterChanged(f) => {
+                self.task_filter = f;
+                self.recompute_startup_snapshots();
+            }
+            Message::BhoSearchChanged(s) => {
+                self.bho_search = s;
+                self.recompute_startup_snapshots();
+            }
+            Message::BhoFilterChanged(f) => {
+                self.bho_filter = f;
+                self.recompute_startup_snapshots();
+            }
+            Message::SortStartupBy(col) => {
+                if self.startup_sort_col == col {
+                    self.startup_sort_asc = !self.startup_sort_asc;
+                } else {
+                    self.startup_sort_col = col;
+                    self.startup_sort_asc = true;
+                }
+                self.recompute_startup_snapshots();
+            }
+            Message::ToggleShowProtectedStartups(v) => {
+                self.show_protected_startups = v;
+                self.settings.show_protected_startups = v;
+                let _ = self.settings.save();
+                self.recompute_startup_snapshots();
+            }
+            Message::SelectStartup(id) => {
+                if self.startup_selected_id.as_deref() != Some(id.as_str()) {
+                    self.startup_selected_id = Some(id);
+                    self.startup_snapshot_rev = self.startup_snapshot_rev.wrapping_add(1);
+                    self.service_snapshot_rev = self.service_snapshot_rev.wrapping_add(1);
+                    self.task_snapshot_rev = self.task_snapshot_rev.wrapping_add(1);
+                    self.bho_snapshot_rev = self.bho_snapshot_rev.wrapping_add(1);
+                }
+            }
+            Message::StartupContextAction { id, action } => {
+                self.startup_selected_id = Some(id.clone());
+                match action.as_str() {
+                    "open_exe" => {
+                        if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
+                            open_startup_exe_location(entry);
+                        }
+                    }
+                    "open_link" => {
+                        if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
+                            open_startup_link_location(entry);
+                        }
+                    }
+                    "run_cmd" => {
+                        if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
+                            match run_startup_command(entry) {
+                                Ok(()) => {
+                                    self.status_note = format!("Launched '{}'", entry.program_name);
+                                }
+                                Err(e) => self.status_note = format!("Launch failed: {e}"),
+                            }
+                        }
+                    }
+                    "copy" => {
+                        if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
+                            let line = format!(
+                                "{} | {} | {}",
+                                entry.program_name, entry.publisher, entry.command
+                            );
+                            win32::copy_text_to_clipboard(&line);
+                            self.status_note = "Copied startup entry to clipboard.".to_string();
+                        }
+                    }
+                    "backup" => {
+                        let bdir = self.settings.effective_backup_dir();
+                        if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
+                            match backup_startup_entry(entry, &bdir) {
+                                Ok(path) => {
+                                    win32::reveal_in_explorer(&path);
+                                    self.status_note =
+                                        format!("Backup saved to {}", path.display());
+                                }
+                                Err(e) => self.status_note = format!("Backup failed: {e}"),
+                            }
+                        }
+                    }
+                    "move_reg" => {
+                        if let Some(entry) = self.startups.iter_mut().find(|e| e.id == id) {
+                            match move_startup_to_registry(entry) {
+                                Ok(()) => {
+                                    let name = entry.program_name.clone();
+                                    self.recompute_startup_snapshots();
+                                    self.status_note =
+                                        format!("Moved '{name}' to Registry Run key.");
+                                }
+                                Err(e) => self.status_note = format!("Move failed: {e}"),
+                            }
+                        }
+                    }
+                    "toggle_all_users" => {
+                        if let Some(entry) = self.startups.iter_mut().find(|e| e.id == id) {
+                            let next = !entry.all_users;
+                            match set_startup_all_users(entry, next) {
+                                Ok(()) => {
+                                    let name = entry.program_name.clone();
+                                    self.recompute_startup_snapshots();
+                                    self.status_note = format!(
+                                        "Set '{name}' scope to {}",
+                                        if next { "All Users" } else { "Current User" }
+                                    );
+                                }
+                                Err(e) => self.status_note = format!("Scope change failed: {e}"),
+                            }
+                        }
+                    }
+                    "toggle_enabled" => {
+                        self.handle_message(Message::ToggleStartupEnabled(id), context);
+                    }
+                    "delete" => {
+                        self.handle_message(Message::DeleteStartupEntry(id), context);
+                    }
+                    _ => {}
+                }
+            }
             Message::ToggleStartupEnabled(id) => {
                 self.startup_selected_id = Some(id.clone());
                 if let Some(entry) = self.startups.iter_mut().find(|e| e.id == id) {
@@ -1488,6 +1739,20 @@ impl BulkUninstallerApp {
                     match set_startup_enabled(entry, target_enable) {
                         Ok(()) => {
                             entry.disabled = !target_enable;
+                            if entry.kind == StartupKind::BrowserHelper {
+                                if let Some(guid) = entry.clsid.as_deref() {
+                                    let base_sub = if entry.is_wow64 {
+                                        r"HKEY_LOCAL_MACHINE\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects"
+                                    } else {
+                                        r"HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects"
+                                    };
+                                    entry.registry_path = Some(if entry.disabled {
+                                        format!(r"{base_sub}\AutorunsDisabled\{guid}")
+                                    } else {
+                                        format!(r"{base_sub}\{guid}")
+                                    });
+                                }
+                            }
                             let msg_name = entry.program_name.clone();
                             self.recompute_startup_snapshots();
                             self.status_note = format!(
@@ -1527,7 +1792,7 @@ impl BulkUninstallerApp {
             }
             Message::DeleteStartupEntry(id) => {
                 if let Some(idx) = self.startups.iter().position(|e| e.id == id) {
-                    let bdir = Self::backup_dir();
+                    let bdir = self.settings.effective_backup_dir();
                     match delete_startup_entry(&self.startups[idx], Some(&bdir)) {
                         Ok(()) => {
                             let name = self.startups[idx].program_name.clone();
@@ -1699,7 +1964,105 @@ impl BulkUninstallerApp {
                     self.dialog = ActiveDialog::None;
                 }
             }
+
+            // Phase 5: Settings, Setup Wizard & i18n
+            Message::SettingsTabChanged(idx) => {
+                self.settings_tab = idx.min(6);
+            }
+            Message::UpdateSetting(op) => {
+                self.apply_setting_op(op);
+            }
+            Message::OpenFirstStartWizard => {
+                self.first_start_step = 0;
+                self.dialog = ActiveDialog::FirstStart;
+            }
+            Message::FirstStartStep(step) => {
+                self.first_start_step = step.min(5);
+            }
+            Message::FinishFirstStart => {
+                self.settings.first_start_completed = true;
+                let _ = self.settings.save();
+                self.dialog = ActiveDialog::None;
+                self.status_note = "Setup saved.".to_string();
+            }
         }
+    }
+
+    fn apply_setting_op(&mut self, op: SettingOp) {
+        match op {
+            SettingOp::SetLanguage(l) => self.settings.language = l,
+            SettingOp::ConfirmUninstall(v) => self.settings.confirm_before_uninstall = v,
+            SettingOp::SingleInstance(v) => self.settings.single_instance = v,
+            SettingOp::ScanRegistry(v) => self.settings.discovery.scan_registry = v,
+            SettingOp::ScanDrives(v) => self.settings.discovery.scan_drives = v,
+            SettingOp::ScanPredefined(v) => self.settings.discovery.scan_predefined = v,
+            SettingOp::ScanChocolatey(v) => self.settings.discovery.scan_chocolatey = v,
+            SettingOp::ScanScoop(v) => self.settings.discovery.scan_scoop = v,
+            SettingOp::ScanSteam(v) => self.settings.discovery.scan_steam = v,
+            SettingOp::ScanStoreApps(v) => self.settings.discovery.scan_store_apps = v,
+            SettingOp::ScanOculus(v) => self.settings.discovery.scan_oculus = v,
+            SettingOp::ScanWinFeatures(v) => {
+                self.settings.discovery.scan_win_features = v;
+                self.basic_filter.show_win_features = v;
+            }
+            SettingOp::ScanWinUpdates(v) => {
+                self.settings.discovery.scan_win_updates = v;
+                self.basic_filter.show_updates = v;
+            }
+            SettingOp::ScanWinGet(v) => {
+                self.settings.discovery.scan_winget = v;
+                self.basic_filter.show_winget = v;
+            }
+            SettingOp::FoldersAutoDetect(v) => self.settings.discovery.folders_auto_detect = v,
+            SettingOp::FoldersRemovable(v) => self.settings.discovery.folders_scan_removable = v,
+            SettingOp::ComputeSizes(v) => self.settings.discovery.compute_sizes = v,
+            SettingOp::ExtractIcons(v) => self.settings.discovery.extract_icons = v,
+            SettingOp::CacheCerts(v) => self.settings.discovery.cache_certificates = v,
+            SettingOp::QuietAutomatization(v) => self.settings.discovery.quiet_automatization = v,
+            SettingOp::QuietKillStuck(v) => {
+                self.settings.discovery.quiet_automatization_kill_stuck = v;
+            }
+            SettingOp::PreferQuietDefault(v) => self.settings.prefer_quiet = v,
+            SettingOp::MaxConcurrent(n) => self.settings.max_concurrent_uninstalls = n.clamp(1, 10),
+            SettingOp::OneLoudLimit(v) => self.settings.one_loud_limit = v,
+            SettingOp::RestoreMode(m) => self.settings.restore_points_mode = m,
+            SettingOp::AutoJunkScan(v) => self.settings.auto_scan_junk_after_uninstall = v,
+            SettingOp::JunkMinConf(c) => self.settings.junk_min_confidence = c,
+            SettingOp::CreateRegBackups(v) => self.settings.create_reg_backups = v,
+            SettingOp::LocalRatings(v) => self.settings.local_ratings_enabled = v,
+            SettingOp::ClearCertCache => {
+                let p = CertificateCache::default_path();
+                let _ = std::fs::remove_file(&p);
+                self.status_note = format!("Cleared certificate cache ({}).", p.display());
+            }
+            SettingOp::ResetDefaults => {
+                let mut def = AppSettings::default();
+                def.first_start_completed = true;
+                self.settings = def;
+                self.sync_live_fields_from_settings();
+                self.recompute_filtered();
+                self.recompute_startup_snapshots();
+                self.status_note = "Restored default settings.".to_string();
+            }
+        }
+        let _ = self.settings.save();
+    }
+
+    pub fn sync_live_fields_from_settings(&mut self) {
+        self.colorblind = self.settings.colorblind;
+        self.use_checkboxes = self.settings.use_checkboxes;
+        self.show_legend = self.settings.show_legend;
+        self.show_toolbar = self.settings.show_toolbar;
+        self.show_treemap = self.settings.show_treemap;
+        self.show_sidebar = self.settings.show_sidebar;
+        self.show_statusbar = self.settings.show_statusbar;
+        self.treemap_log_scale = self.settings.treemap_log_scale;
+        self.highlight_special = self.settings.highlight_special;
+        self.show_protected_startups = self.settings.show_protected_startups;
+        self.test_certificates = self.settings.discovery.test_certificates;
+        self.test_invalid = self.settings.test_invalid;
+        self.junk_move_to_trash = self.settings.junk_move_to_trash;
+        self.advanced_mode = self.settings.advanced_mode;
     }
 
     fn open_wizard_for_apps(&mut self, selected: Vec<AppEntry>, quiet: bool, force_delete: bool) {
@@ -1972,6 +2335,8 @@ impl BulkUninstallerApp {
             }
             "tool_startup" => self.handle_message(Message::Navigate(NavSection::Startup), context),
             "tool_services" => self.handle_message(Message::Navigate(NavSection::Services), context),
+            "tool_tasks" => self.handle_message(Message::Navigate(NavSection::ScheduledTasks), context),
+            "tool_bho" => self.handle_message(Message::Navigate(NavSection::BrowserHelpers), context),
             "tool_leftovers" => {
                 self.section = NavSection::Leftovers;
                 if !self.junk_scanning && self.junk_nodes.is_empty() {
@@ -1979,6 +2344,10 @@ impl BulkUninstallerApp {
                 }
             }
             "tool_settings" => self.section = NavSection::Settings,
+            "first_start" => {
+                self.first_start_step = 0;
+                self.dialog = ActiveDialog::FirstStart;
+            }
             "tool_appwiz" => win32::open_url_or_path("appwiz.cpl"),
             "tool_cleanmgr" => win32::open_url_or_path("cleanmgr.exe"),
             "tool_rstrui" => win32::open_url_or_path("rstrui.exe"),

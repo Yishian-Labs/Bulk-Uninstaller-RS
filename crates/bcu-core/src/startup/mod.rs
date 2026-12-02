@@ -6,12 +6,12 @@ use crate::metadata::extract_command_executable;
 use crate::model::{strip_version_from_name, AppEntry};
 use crate::uninstaller::{resolve_lnk_target, simple_delete_directory};
 use crate::win32::{
-    enum_reg_subkeys, export_reg_key_v5, from_wide_nul, open_in_regedit, parse_reg_path,
-    read_reg_values_map, reg_delete_tree, reg_delete_value, reg_set_binary, reveal_in_explorer,
-    to_wide, RegHive, RegView,
+    enum_reg_subkeys, export_reg_key_v5, from_wide_nul, get_file_version_info, open_in_regedit,
+    parse_reg_path, read_reg_values_map, reg_delete_tree, reg_delete_value, reg_key_exists,
+    reg_set_binary, reg_set_string, reveal_in_explorer, to_wide, RegHive, RegView,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -58,6 +58,7 @@ pub struct StartupEntryItem {
     pub id: String,
     pub program_name: String,
     pub program_name_trimmed: String,
+    pub publisher: String,
     pub command: String,
     pub command_file_path: Option<PathBuf>,
     pub kind: StartupKind,
@@ -75,6 +76,80 @@ pub struct StartupEntryItem {
     pub clsid: Option<String>,
     pub parent_app_id: Option<String>,
     pub parent_app_name: Option<String>,
+}
+
+fn windir_lower() -> String {
+    std::env::var("WINDIR")
+        .unwrap_or_else(|_| r"C:\Windows".to_string())
+        .trim_end_matches(['\\', '/'])
+        .to_ascii_lowercase()
+}
+
+fn is_windir_path(path: Option<&Path>, wd_lc: &str) -> bool {
+    path.is_some_and(|p| {
+        let s = p.to_string_lossy().to_ascii_lowercase();
+        s == wd_lc || s.starts_with(&format!("{wd_lc}\\"))
+    })
+}
+
+fn resolve_command_path(raw: &str, windir: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = if let Some(rest) = trimmed.strip_prefix(r"\SystemRoot\") {
+        format!("{windir}\\{rest}")
+    } else if trimmed.to_ascii_lowercase().starts_with("system32\\") {
+        format!("{windir}\\{trimmed}")
+    } else {
+        let mut s = trimmed.to_string();
+        for env_key in [
+            "SystemRoot",
+            "WINDIR",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "CommonProgramFiles",
+            "CommonProgramFiles(x86)",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            let needle = format!("%{env_key}%");
+            if let Ok(val) = std::env::var(env_key) {
+                if s.to_ascii_lowercase().contains(&needle.to_ascii_lowercase()) {
+                    // Case-insensitive env var expansion
+                    let lower = s.to_ascii_lowercase();
+                    if let Some(pos) = lower.find(&needle.to_ascii_lowercase()) {
+                        s = format!("{}{}{}", &s[..pos], val, &s[pos + needle.len()..]);
+                    }
+                }
+            }
+        }
+        s
+    };
+    extract_command_executable(&normalized)
+        .map(|(p, _)| p)
+        .or_else(|| Some(PathBuf::from(normalized)))
+}
+
+fn resolve_publisher_cached(
+    path: Option<&Path>,
+    cache: &mut HashMap<PathBuf, String>,
+) -> String {
+    let Some(p) = path else {
+        return String::new();
+    };
+    if let Some(hit) = cache.get(p) {
+        return hit.clone();
+    }
+    let pub_str = if p.is_file() {
+        get_file_version_info(p)
+            .and_then(|v| v.company_name)
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    cache.insert(p.to_path_buf(), pub_str.clone());
+    pub_str
 }
 
 pub fn discover_fast_startups() -> Vec<StartupEntryItem> {
@@ -209,6 +284,8 @@ fn is_approved_disabled(bytes: &[u8]) -> bool {
 
 fn discover_normal_startups() -> Vec<StartupEntryItem> {
     let mut out = Vec::new();
+    let wd_lc = windir_lower();
+    let mut pub_cache = HashMap::new();
     for pt in RUN_POINTS {
         let Some(vals) = read_reg_values_map(pt.hive, pt.subkey, pt.view) else {
             continue;
@@ -223,12 +300,15 @@ fn discover_normal_startups() -> Vec<StartupEntryItem> {
                 .and_then(|m| m.get(&val_lc))
                 .and_then(|(_, v)| v.as_bytes())
                 .is_some_and(is_approved_disabled);
-            let cmd_exe = extract_command_executable(cmd).map(|(p, _)| p);
+            let cmd_exe = resolve_command_path(cmd, &wd_lc);
+            let publisher = resolve_publisher_cached(cmd_exe.as_deref(), &mut pub_cache);
+            let is_protected = is_windir_path(cmd_exe.as_deref(), &wd_lc);
             let full_reg = format!("{}\\{}", pt.hive.prefix(), pt.subkey);
             out.push(StartupEntryItem {
                 id: format!("reg::{}::{}", pt.label, orig_name),
                 program_name: orig_name.clone(),
                 program_name_trimmed: strip_version_from_name(&orig_name),
+                publisher,
                 command: cmd.to_string(),
                 command_file_path: cmd_exe,
                 kind: if pt.is_run_once {
@@ -240,7 +320,7 @@ fn discover_normal_startups() -> Vec<StartupEntryItem> {
                 all_users: pt.all_users,
                 is_wow64: pt.is_wow64,
                 disabled,
-                is_protected: false,
+                is_protected,
                 registry_path: Some(full_reg),
                 registry_value_name: Some(orig_name),
                 shortcut_path: None,
@@ -302,6 +382,8 @@ fn discover_normal_startups() -> Vec<StartupEntryItem> {
                 .and_then(|m| m.get(&file_name.to_ascii_lowercase()))
                 .and_then(|(_, v)| v.as_bytes())
                 .is_some_and(is_approved_disabled);
+            let publisher = resolve_publisher_cached(Some(&resolved), &mut pub_cache);
+            let is_protected = is_windir_path(Some(&resolved), &wd_lc);
             let stem = p
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -310,6 +392,7 @@ fn discover_normal_startups() -> Vec<StartupEntryItem> {
                 id: format!("folder::{}::{}", label, file_name),
                 program_name: file_name.to_string(),
                 program_name_trimmed: strip_version_from_name(stem),
+                publisher,
                 command: resolved.to_string_lossy().to_string(),
                 command_file_path: Some(resolved),
                 kind: StartupKind::StartupFolder,
@@ -317,7 +400,7 @@ fn discover_normal_startups() -> Vec<StartupEntryItem> {
                 all_users,
                 is_wow64: false,
                 disabled,
-                is_protected: false,
+                is_protected,
                 registry_path: None,
                 registry_value_name: Some(file_name.to_string()),
                 shortcut_path: Some(p),
@@ -356,6 +439,8 @@ pub fn discover_scheduled_tasks() -> Vec<StartupEntryItem> {
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let wd_lc = windir_lower();
+    let mut pub_cache = HashMap::new();
     let mut out = Vec::new();
     for line in stdout.lines() {
         let mut parts = line.splitn(4, '|');
@@ -370,11 +455,14 @@ pub fn discover_scheduled_tasks() -> Vec<StartupEntryItem> {
         if cmd.is_empty() {
             continue;
         }
-        let cmd_exe = extract_command_executable(cmd).map(|(p, _)| p);
+        let cmd_exe = resolve_command_path(cmd, &wd_lc);
+        let publisher = resolve_publisher_cached(cmd_exe.as_deref(), &mut pub_cache);
+        let is_prot = full.starts_with(r"\Microsoft\") || is_windir_path(cmd_exe.as_deref(), &wd_lc);
         out.push(StartupEntryItem {
             id: format!("task::{full}"),
             program_name: name.to_string(),
             program_name_trimmed: strip_version_from_name(name),
+            publisher,
             command: cmd.to_string(),
             command_file_path: cmd_exe,
             kind: StartupKind::ScheduledTask,
@@ -382,7 +470,7 @@ pub fn discover_scheduled_tasks() -> Vec<StartupEntryItem> {
             all_users: true,
             is_wow64: false,
             disabled: !enabled,
-            is_protected: full.starts_with(r"\Microsoft\"),
+            is_protected: is_prot,
             registry_path: None,
             registry_value_name: None,
             shortcut_path: None,
@@ -410,32 +498,54 @@ fn discover_bho_entries() -> Vec<StartupEntryItem> {
             RegView::Key32,
         ),
     ];
+    let wd_lc = windir_lower();
+    let mut pub_cache = HashMap::new();
     let mut out = Vec::new();
     for (base_sub, is_wow64, view) in bho_roots {
-        for guid in enum_reg_subkeys(RegHive::LocalMachine, base_sub, view) {
-            if guid.eq_ignore_ascii_case("AutorunsDisabled") {
-                continue;
+        let active_guids = enum_reg_subkeys(RegHive::LocalMachine, base_sub, view);
+        let disabled_base = format!(r"{base_sub}\AutorunsDisabled");
+        let disabled_guids = enum_reg_subkeys(RegHive::LocalMachine, &disabled_base, view);
+
+        let mut pairs: Vec<(String, bool)> = Vec::new();
+        for g in active_guids {
+            if !g.eq_ignore_ascii_case("AutorunsDisabled") {
+                pairs.push((g, false));
             }
-            let disabled_key = format!(r"{base_sub}\AutorunsDisabled\{guid}");
+        }
+        for g in disabled_guids {
+            if !pairs.iter().any(|(existing, _)| existing.eq_ignore_ascii_case(&g)) {
+                pairs.push((g, true));
+            }
+        }
+
+        for (guid, is_disabled) in pairs {
             let active_key = format!(r"{base_sub}\{guid}");
-            let is_disabled =
-                crate::win32::reg_key_exists(RegHive::LocalMachine, &disabled_key, view);
+            let current_key = if is_disabled {
+                format!(r"{disabled_base}\{guid}")
+            } else {
+                active_key.clone()
+            };
 
             let clsid_sub = format!(r"SOFTWARE\Classes\CLSID\{guid}");
             let inproc_sub = format!(r"{clsid_sub}\InprocServer32");
             let clsid_name = read_reg_values_map(RegHive::LocalMachine, &clsid_sub, view)
                 .and_then(|m| m.get("").and_then(|(_, v)| v.as_str()).map(str::to_string))
                 .unwrap_or_else(|| guid.clone());
-            let dll_path = read_reg_values_map(RegHive::LocalMachine, &inproc_sub, view)
-                .and_then(|m| m.get("").and_then(|(_, v)| v.as_str()).map(PathBuf::from));
+            let raw_dll = read_reg_values_map(RegHive::LocalMachine, &inproc_sub, view)
+                .and_then(|m| m.get("").and_then(|(_, v)| v.as_str()).map(str::to_string));
+            let dll_path = raw_dll.as_deref().and_then(|r| resolve_command_path(r, &wd_lc));
+            let publisher = resolve_publisher_cached(dll_path.as_deref(), &mut pub_cache);
+            let is_prot = is_windir_path(dll_path.as_deref(), &wd_lc);
 
             out.push(StartupEntryItem {
                 id: format!("bho::{guid}::{is_wow64}"),
                 program_name: clsid_name.clone(),
                 program_name_trimmed: strip_version_from_name(&clsid_name),
+                publisher,
                 command: dll_path
                     .as_ref()
                     .map(|p| p.to_string_lossy().to_string())
+                    .or(raw_dll)
                     .unwrap_or_default(),
                 command_file_path: dll_path,
                 kind: StartupKind::BrowserHelper,
@@ -443,8 +553,8 @@ fn discover_bho_entries() -> Vec<StartupEntryItem> {
                 all_users: true,
                 is_wow64,
                 disabled: is_disabled,
-                is_protected: false,
-                registry_path: Some(format!(r"HKEY_LOCAL_MACHINE\{active_key}")),
+                is_protected: is_prot,
+                registry_path: Some(format!(r"HKEY_LOCAL_MACHINE\{current_key}")),
                 registry_value_name: Some(guid.clone()),
                 shortcut_path: None,
                 task_full_name: None,
@@ -510,9 +620,8 @@ fn discover_windows_services() -> Vec<StartupEntryItem> {
         return out;
     }
 
-    let windir_lc = std::env::var("WINDIR")
-        .unwrap_or_else(|_| r"C:\Windows".to_string())
-        .to_ascii_lowercase();
+    let windir_lc = windir_lower();
+    let mut pub_cache = HashMap::new();
 
     let slice = unsafe {
         std::slice::from_raw_parts(buf.as_ptr().cast::<ENUM_SERVICE_STATUS_PROCESSW>(), count as usize)
@@ -548,11 +657,10 @@ fn discover_windows_services() -> Vec<StartupEntryItem> {
             unsafe { CloseServiceHandle(h_svc) };
         }
 
-        let cmd_exe = extract_command_executable(&bin_path).map(|(p, _)| p);
+        let cmd_exe = resolve_command_path(&bin_path, &windir_lc);
+        let publisher = resolve_publisher_cached(cmd_exe.as_deref(), &mut pub_cache);
         let is_core_windows = bin_path.to_ascii_lowercase().contains("svchost.exe")
-            || cmd_exe
-                .as_ref()
-                .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().starts_with(&windir_lc));
+            || is_windir_path(cmd_exe.as_deref(), &windir_lc);
 
         let name_shown = if disp_name.is_empty() {
             svc_name.clone()
@@ -564,6 +672,7 @@ fn discover_windows_services() -> Vec<StartupEntryItem> {
             id: format!("svc::{svc_name}"),
             program_name: name_shown.clone(),
             program_name_trimmed: strip_version_from_name(&name_shown),
+            publisher,
             command: bin_path,
             command_file_path: cmd_exe,
             kind: StartupKind::WindowsService,
@@ -715,6 +824,9 @@ pub fn assign_startup_entries(apps: &mut [AppEntry], startups: &mut [StartupEntr
                 if st.parent_app_id.is_none() {
                     st.parent_app_id = Some(app.id.clone());
                     st.parent_app_name = Some(app.display_name.clone());
+                    if st.publisher.trim().is_empty() && !app.publisher.trim().is_empty() {
+                        st.publisher = app.publisher.clone();
+                    }
                 }
             }
         }
@@ -818,7 +930,39 @@ pub fn set_startup_enabled(entry: &StartupEntryItem, enable: bool) -> Result<(),
             }
         }
         StartupKind::BrowserHelper => {
-            Err("Browser Helper Object enable/disable toggle requires IE AutorunsDisabled migration".to_string())
+            let guid = entry
+                .clsid
+                .as_deref()
+                .ok_or_else(|| "Missing BHO CLSID".to_string())?;
+            let base_sub = if entry.is_wow64 {
+                r"SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects"
+            } else {
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Browser Helper Objects"
+            };
+            let active_sub = format!(r"{base_sub}\{guid}");
+            let disabled_sub = format!(r"{base_sub}\AutorunsDisabled\{guid}");
+            let view = if entry.is_wow64 { RegView::Key32 } else { RegView::Key64 };
+            let (src, dst) = if enable {
+                (&disabled_sub, &active_sub)
+            } else {
+                (&active_sub, &disabled_sub)
+            };
+            // Copy default string / NoExplorer flags if readable, then create dst key & delete src key
+            let vals = read_reg_values_map(RegHive::LocalMachine, src, view);
+            reg_set_string(RegHive::LocalMachine, dst, "", &entry.program_name)?;
+            if let Some(m) = vals {
+                for (_, (k, v)) in m {
+                    if let Some(s) = v.as_str() {
+                        let _ = reg_set_string(RegHive::LocalMachine, dst, &k, s);
+                    } else if let Some(d) = v.as_u32() {
+                        let _ = crate::win32::reg_set_dword(RegHive::LocalMachine, dst, &k, d);
+                    }
+                }
+            }
+            if reg_key_exists(RegHive::LocalMachine, src, view) {
+                reg_delete_tree(RegHive::LocalMachine, src)?;
+            }
+            Ok(())
         }
     }
 }
@@ -957,6 +1101,60 @@ pub fn delete_startup_entry(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupSortColumn {
+    #[default]
+    Name,
+    Enabled,
+    Publisher,
+    Kind,
+    Location,
+}
+
+pub fn sort_startup_items(items: &mut [StartupEntryItem], col: StartupSortColumn, asc: bool) {
+    items.sort_by(|a, b| {
+        let ord = match col {
+            StartupSortColumn::Name => a
+                .program_name
+                .to_ascii_lowercase()
+                .cmp(&b.program_name.to_ascii_lowercase()),
+            StartupSortColumn::Enabled => a.disabled.cmp(&b.disabled).then_with(|| {
+                a.program_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.program_name.to_ascii_lowercase())
+            }),
+            StartupSortColumn::Publisher => a
+                .publisher
+                .to_ascii_lowercase()
+                .cmp(&b.publisher.to_ascii_lowercase())
+                .then_with(|| {
+                    a.program_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.program_name.to_ascii_lowercase())
+                }),
+            StartupSortColumn::Kind => a.kind.label().cmp(b.kind.label()).then_with(|| {
+                a.program_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.program_name.to_ascii_lowercase())
+            }),
+            StartupSortColumn::Location => a
+                .location_display
+                .to_ascii_lowercase()
+                .cmp(&b.location_display.to_ascii_lowercase())
+                .then_with(|| {
+                    a.program_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.program_name.to_ascii_lowercase())
+                }),
+        };
+        if asc {
+            ord
+        } else {
+            ord.reverse()
+        }
+    });
+}
+
 pub fn open_startup_location(entry: &StartupEntryItem) {
     if let Some(p) = entry.shortcut_path.as_ref().or(entry.command_file_path.as_ref()) {
         reveal_in_explorer(p);
@@ -964,6 +1162,221 @@ pub fn open_startup_location(entry: &StartupEntryItem) {
         open_in_regedit(rp);
     } else if entry.kind == StartupKind::ScheduledTask {
         let _ = Command::new("mmc.exe").arg("taskschd.msc").spawn();
+    }
+}
+
+pub fn open_startup_exe_location(entry: &StartupEntryItem) {
+    if let Some(p) = entry.command_file_path.as_ref() {
+        reveal_in_explorer(p);
+    } else {
+        open_startup_location(entry);
+    }
+}
+
+pub fn open_startup_link_location(entry: &StartupEntryItem) {
+    if let Some(p) = entry.shortcut_path.as_ref() {
+        reveal_in_explorer(p);
+    } else if let Some(rp) = entry.registry_path.as_deref() {
+        open_in_regedit(rp);
+    } else if entry.kind == StartupKind::ScheduledTask {
+        let _ = Command::new("mmc.exe").arg("taskschd.msc").spawn();
+    }
+}
+
+pub fn run_startup_command(entry: &StartupEntryItem) -> Result<(), String> {
+    if let Some(exe) = entry.command_file_path.as_ref() {
+        let trimmed = entry.command.trim();
+        let rest_args = if trimmed.starts_with('"') {
+            trimmed[1..]
+                .split_once('"')
+                .map(|(_, after)| after.trim())
+                .unwrap_or("")
+        } else {
+            let exe_s = exe.to_string_lossy();
+            trimmed
+                .strip_prefix(exe_s.as_ref())
+                .map(str::trim)
+                .or_else(|| trimmed.split_once(char::is_whitespace).map(|(_, a)| a.trim()))
+                .unwrap_or("")
+        };
+        let mut cmd = Command::new(exe);
+        if !rest_args.is_empty() {
+            cmd.raw_arg(rest_args);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed starting command: {e}"))
+    } else if !entry.command.trim().is_empty() {
+        crate::win32::open_url_or_path(entry.command.trim());
+        Ok(())
+    } else {
+        Err("Entry has no command to run".to_string())
+    }
+}
+
+pub fn backup_startup_entry(entry: &StartupEntryItem, backup_dir: &Path) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(backup_dir).map_err(|e| format!("Backup dir error: {e}"))?;
+    let safe_name: String = entry
+        .program_name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+
+    if let Some(rp) = entry.registry_path.as_deref() {
+        if let Some((hive, sub)) = parse_reg_path(rp) {
+            let mut reg_txt = String::new();
+            export_reg_key_v5(hive, &sub, 2, &mut reg_txt);
+            if !reg_txt.is_empty() {
+                let out_path = backup_dir.join(format!("startup_{safe_name}.reg"));
+                std::fs::write(&out_path, reg_txt)
+                    .map_err(|e| format!("Failed writing backup: {e}"))?;
+                return Ok(out_path);
+            }
+        }
+    }
+    if let Some(lnk) = entry.shortcut_path.as_ref().filter(|p| p.is_file()) {
+        let fname = lnk
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("startup.lnk");
+        let out_path = backup_dir.join(format!("startup_{safe_name}_{fname}"));
+        std::fs::copy(lnk, &out_path).map_err(|e| format!("Failed copying shortcut: {e}"))?;
+        return Ok(out_path);
+    }
+    if let Some(task_name) = entry.task_full_name.as_deref() {
+        let out = Command::new("schtasks.exe")
+            .args(["/Query", "/XML", "/TN", task_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() && !o.stdout.is_empty() {
+                let out_path = backup_dir.join(format!("task_{safe_name}.xml"));
+                std::fs::write(&out_path, o.stdout)
+                    .map_err(|e| format!("Failed saving task XML: {e}"))?;
+                return Ok(out_path);
+            }
+        }
+    }
+    let summary_path = backup_dir.join(format!("startup_{safe_name}.txt"));
+    let body = format!(
+        "{} | {} | {}\nKind: {}\nLocation: {}\n",
+        entry.program_name,
+        entry.publisher,
+        entry.command,
+        entry.kind.label(),
+        entry.location_display
+    );
+    std::fs::write(&summary_path, body).map_err(|e| format!("Failed writing summary: {e}"))?;
+    Ok(summary_path)
+}
+
+pub fn move_startup_to_registry(entry: &mut StartupEntryItem) -> Result<(), String> {
+    if entry.kind != StartupKind::StartupFolder {
+        return Err("Only Startup Folder shortcuts can be moved to Registry".to_string());
+    }
+    let lnk = entry
+        .shortcut_path
+        .clone()
+        .ok_or_else(|| "Missing shortcut path".to_string())?;
+    let val_name = Path::new(&entry.program_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&entry.program_name)
+        .to_string();
+    let hive = if entry.all_users {
+        RegHive::LocalMachine
+    } else {
+        RegHive::CurrentUser
+    };
+    let sub = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+    let cmd_str = if entry.command.contains(' ') && !entry.command.starts_with('"') {
+        format!("\"{}\"", entry.command)
+    } else {
+        entry.command.clone()
+    };
+    reg_set_string(hive, sub, &val_name, &cmd_str)?;
+    let _ = trash::delete(&lnk).or_else(|_| std::fs::remove_file(&lnk));
+
+    entry.kind = StartupKind::RunRegistry;
+    entry.location_display = if entry.all_users {
+        r"HKLM\Run".to_string()
+    } else {
+        r"HKCU\Run".to_string()
+    };
+    entry.registry_path = Some(format!("{}\\{}", hive.prefix(), sub));
+    entry.registry_value_name = Some(val_name);
+    entry.shortcut_path = None;
+    Ok(())
+}
+
+pub fn set_startup_all_users(entry: &mut StartupEntryItem, all_users: bool) -> Result<(), String> {
+    if entry.all_users == all_users {
+        return Ok(());
+    }
+    match entry.kind {
+        StartupKind::RunRegistry | StartupKind::RunOnceRegistry => {
+            let val_name = entry
+                .registry_value_name
+                .clone()
+                .ok_or_else(|| "Missing value name".to_string())?;
+            let old_hive = if entry.all_users {
+                RegHive::LocalMachine
+            } else {
+                RegHive::CurrentUser
+            };
+            let new_hive = if all_users {
+                RegHive::LocalMachine
+            } else {
+                RegHive::CurrentUser
+            };
+            let sub = if entry.kind == StartupKind::RunOnceRegistry {
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\RunOnce"
+            } else {
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+            };
+            reg_set_string(new_hive, sub, &val_name, &entry.command)?;
+            reg_delete_value(old_hive, sub, &val_name)?;
+            entry.all_users = all_users;
+            entry.is_wow64 = false;
+            entry.registry_path = Some(format!("{}\\{}", new_hive.prefix(), sub));
+            entry.location_display = match (all_users, entry.kind) {
+                (true, StartupKind::RunOnceRegistry) => r"HKLM\RunOnce".to_string(),
+                (false, StartupKind::RunOnceRegistry) => r"HKCU\RunOnce".to_string(),
+                (true, _) => r"HKLM\Run".to_string(),
+                (false, _) => r"HKCU\Run".to_string(),
+            };
+            Ok(())
+        }
+        StartupKind::StartupFolder => {
+            let src = entry
+                .shortcut_path
+                .clone()
+                .ok_or_else(|| "Missing shortcut path".to_string())?;
+            let dst_dir = if all_users {
+                PathBuf::from(std::env::var("ProgramData").map_err(|_| "Missing ProgramData")?)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\Startup")
+            } else {
+                PathBuf::from(std::env::var("APPDATA").map_err(|_| "Missing APPDATA")?)
+                    .join(r"Microsoft\Windows\Start Menu\Programs\Startup")
+            };
+            std::fs::create_dir_all(&dst_dir)
+                .map_err(|e| format!("Failed creating Startup dir: {e}"))?;
+            let fname = src
+                .file_name()
+                .ok_or_else(|| "Invalid shortcut filename".to_string())?;
+            let dst = dst_dir.join(fname);
+            std::fs::copy(&src, &dst).map_err(|e| format!("Copy failed (admin may be required): {e}"))?;
+            std::fs::remove_file(&src).map_err(|e| format!("Remove original failed: {e}"))?;
+            entry.all_users = all_users;
+            entry.shortcut_path = Some(dst);
+            entry.location_display = if all_users {
+                r"Common\Startup".to_string()
+            } else {
+                r"User\Startup".to_string()
+            };
+            Ok(())
+        }
+        _ => Err("Scope change is only supported for Run keys and Startup folders".to_string()),
     }
 }
 
@@ -1047,6 +1460,7 @@ mod tests {
             id: "run::ABDownloadManager".to_string(),
             program_name: "ABDownloadManager".to_string(),
             program_name_trimmed: "ABDownloadManager".to_string(),
+            publisher: "abdownloadmanager.com".to_string(),
             command: r#""C:\Users\demo\AppData\Local\ABDownloadManager\ABDownloadManager.exe" --background"#.to_string(),
             command_file_path: Some(PathBuf::from(
                 r"C:\Users\demo\AppData\Local\ABDownloadManager\ABDownloadManager.exe",
@@ -1084,6 +1498,7 @@ mod tests {
             id: "svc::svchost".to_string(),
             program_name: "AarSvc".to_string(),
             program_name_trimmed: "AarSvc".to_string(),
+            publisher: "Microsoft Corporation".to_string(),
             command: r"C:\Windows\system32\svchost.exe -k netsvcs".to_string(),
             command_file_path: Some(PathBuf::from(r"C:\Windows\system32\svchost.exe")),
             kind: StartupKind::WindowsService,

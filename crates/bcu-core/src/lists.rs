@@ -1078,6 +1078,52 @@ impl RowCategoryColor {
             (Self::Default, _) => None,
         }
     }
+
+    /// Returns `(row_bg_argb, left_accent_argb)` calibrated for crisp legibility over dark Mica.
+    pub const fn dark_row_fill_and_accent(
+        self,
+        colorblind: bool,
+    ) -> Option<((u8, u8, u8, u8), (u8, u8, u8, u8))> {
+        match (self, colorblind) {
+            (Self::VerifiedCert, false) => {
+                Some(((64, 34, 155, 84), (245, 74, 222, 128))) // Emerald
+            }
+            (Self::VerifiedCert, true) => {
+                Some(((68, 210, 48, 40), (245, 246, 56, 45)))
+            }
+            (Self::UnverifiedCert, false) => {
+                Some(((68, 45, 118, 215), (245, 96, 165, 250))) // Sky Blue
+            }
+            (Self::UnverifiedCert, true) => {
+                Some(((68, 220, 118, 56), (245, 252, 141, 89)))
+            }
+            (Self::InvalidOrMissing, false) => {
+                Some(((56, 110, 118, 129), (220, 156, 163, 175))) // Slate Gray
+            }
+            (Self::InvalidOrMissing, true) => {
+                Some(((64, 65, 118, 190), (245, 81, 137, 211)))
+            }
+            (Self::Orphaned, false) => {
+                Some(((72, 204, 96, 62), (245, 251, 146, 60))) // Coral / Unregistered
+            }
+            (Self::Orphaned, true) => {
+                Some(((64, 112, 165, 200), (245, 145, 191, 219)))
+            }
+            (Self::WindowsFeature, false) => {
+                Some(((68, 142, 82, 214), (245, 192, 132, 252))) // Violet
+            }
+            (Self::WindowsFeature, true) => {
+                Some(((64, 218, 185, 96), (245, 254, 224, 144)))
+            }
+            (Self::StoreApp, false) => {
+                Some(((64, 24, 172, 194), (245, 34, 211, 238))) // Cyan
+            }
+            (Self::StoreApp, true) => {
+                Some(((58, 155, 182, 192), (235, 201, 218, 222)))
+            }
+            (Self::Default, _) => None,
+        }
+    }
 }
 
 #[cfg(test)]

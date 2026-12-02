@@ -1,9 +1,13 @@
 //! Virtualized native WinUI 3 pages for:
-//! - Startup Manager (`NavSection::Startup` — Run/RunOnce, Startup Folders, Scheduled Tasks, BHO)
+//! - Startup Manager (`NavSection::Startup` — Run/RunOnce, Startup Folders)
 //! - Windows Services (`NavSection::Services` — SCM Services)
+//! - Scheduled Tasks (`NavSection::ScheduledTasks` — Windows Task Scheduler)
+//! - Browser Extensions (`NavSection::BrowserHelpers` — IE / Shell BHOs)
 
-use crate::state::{BulkUninstallerApp, Message, ServiceFilter, StartupKindFilter};
-use bcu_core::startup::{StartupEntryItem, StartupKind};
+use crate::menus::key_to_str;
+use crate::state::{BulkUninstallerApp, Message, ServiceFilter, StartupKindFilter, TaskStateFilter};
+use bcu_core::startup::{StartupEntryItem, StartupKind, StartupSortColumn};
+use bcu_core::tr;
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -11,13 +15,17 @@ pub fn build_startup_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
-    let (total, enabled_count, disabled_count, linked_count) = count_entries(&app.startups, false);
+    let (total, enabled_count, disabled_count, linked_count) = count_entries(&app.startups, |s| {
+        matches!(
+            s.kind,
+            StartupKind::RunRegistry | StartupKind::RunOnceRegistry | StartupKind::StartupFolder
+        )
+    });
 
     let chips: Vec<View> = [
-        (StartupKindFilter::All, "All Startup"),
-        (StartupKindFilter::RunAndFolders, "Run & Folders"),
-        (StartupKindFilter::ScheduledTasks, "Scheduled Tasks"),
-        (StartupKindFilter::BrowserHelpers, "Browser Helpers (BHO)"),
+        (StartupKindFilter::All, "All Run & Folders"),
+        (StartupKindFilter::RunKeys, "Registry Run/RunOnce"),
+        (StartupKindFilter::Folders, "Startup Folders"),
     ]
     .into_iter()
     .map(|(kf, lbl)| {
@@ -32,19 +40,19 @@ pub fn build_startup_page(
     render_entries_page(
         app,
         context,
-        "Startup Manager",
+        tr(app.settings.language, "Startup Manager", "Administrador de Inicio"),
         total,
         enabled_count,
         disabled_count,
         linked_count,
         Rc::clone(&app.startup_entries_snapshot),
         app.startup_snapshot_rev,
-        app.startups_scanning || app.scheduled_tasks_scanning,
+        app.startups_scanning,
         &app.startup_search,
-        "Search Run keys, Startup folders, Scheduled Tasks, BHOs, or linked apps...",
+        "Search Run/RunOnce keys, Startup folders, publishers, or commands...",
         context.callback(|s: Rc<str>| Message::StartupSearchChanged(s.to_string())),
         chips,
-        "Enumerating Run/RunOnce, Startup folders, Scheduled Tasks & BHOs...",
+        "Enumerating Run/RunOnce registry keys & Startup folders...",
         "No startup entries match the active filter.",
     )
 }
@@ -53,7 +61,8 @@ pub fn build_services_page(
     app: &BulkUninstallerApp,
     context: &mut ViewContext<BulkUninstallerApp>,
 ) -> View {
-    let (total, enabled_count, disabled_count, linked_count) = count_entries(&app.startups, true);
+    let (total, enabled_count, disabled_count, linked_count) =
+        count_entries(&app.startups, |s| s.kind == StartupKind::WindowsService);
 
     let chips: Vec<View> = [
         (ServiceFilter::All, "All Services"),
@@ -74,7 +83,7 @@ pub fn build_services_page(
     render_entries_page(
         app,
         context,
-        "Windows Services",
+        tr(app.settings.language, "Windows Services", "Servicios de Windows"),
         total,
         enabled_count,
         disabled_count,
@@ -83,7 +92,7 @@ pub fn build_services_page(
         app.service_snapshot_rev,
         app.startups_scanning,
         &app.service_search,
-        "Search Windows service names, executables, or linked apps...",
+        "Search Windows service names, publishers, executables, or linked apps...",
         context.callback(|s: Rc<str>| Message::ServiceSearchChanged(s.to_string())),
         chips,
         "Enumerating Windows Services (SCM)...",
@@ -91,14 +100,104 @@ pub fn build_services_page(
     )
 }
 
-fn count_entries(all: &[StartupEntryItem], only_services: bool) -> (usize, usize, usize, usize) {
+pub fn build_tasks_page(
+    app: &BulkUninstallerApp,
+    context: &mut ViewContext<BulkUninstallerApp>,
+) -> View {
+    let (total, enabled_count, disabled_count, linked_count) =
+        count_entries(&app.startups, |s| s.kind == StartupKind::ScheduledTask);
+
+    let chips: Vec<View> = [
+        (TaskStateFilter::All, "All Tasks"),
+        (TaskStateFilter::Enabled, "Enabled"),
+        (TaskStateFilter::Disabled, "Disabled"),
+    ]
+    .into_iter()
+    .map(|(tf, lbl)| {
+        chip_button(
+            lbl,
+            app.task_filter == tf,
+            context.message(Message::TaskFilterChanged(tf)),
+        )
+    })
+    .collect();
+
+    render_entries_page(
+        app,
+        context,
+        tr(app.settings.language, "Scheduled Tasks", "Tareas Programadas"),
+        total,
+        enabled_count,
+        disabled_count,
+        linked_count,
+        Rc::clone(&app.task_entries_snapshot),
+        app.task_snapshot_rev,
+        app.startups_scanning || app.scheduled_tasks_scanning,
+        &app.task_search,
+        "Search task names, publishers, commands, or task paths...",
+        context.callback(|s: Rc<str>| Message::TaskSearchChanged(s.to_string())),
+        chips,
+        "Enumerating Windows Scheduled Tasks...",
+        "No scheduled tasks match the active filter.",
+    )
+}
+
+pub fn build_bho_page(
+    app: &BulkUninstallerApp,
+    context: &mut ViewContext<BulkUninstallerApp>,
+) -> View {
+    let (total, enabled_count, disabled_count, linked_count) =
+        count_entries(&app.startups, |s| s.kind == StartupKind::BrowserHelper);
+
+    let chips: Vec<View> = [
+        (TaskStateFilter::All, "All Extensions"),
+        (TaskStateFilter::Enabled, "Enabled"),
+        (TaskStateFilter::Disabled, "Disabled"),
+    ]
+    .into_iter()
+    .map(|(tf, lbl)| {
+        chip_button(
+            lbl,
+            app.bho_filter == tf,
+            context.message(Message::BhoFilterChanged(tf)),
+        )
+    })
+    .collect();
+
+    render_entries_page(
+        app,
+        context,
+        tr(
+            app.settings.language,
+            "Browser Extensions (BHO)",
+            "Extensiones de Navegador",
+        ),
+        total,
+        enabled_count,
+        disabled_count,
+        linked_count,
+        Rc::clone(&app.bho_entries_snapshot),
+        app.bho_snapshot_rev,
+        app.startups_scanning,
+        &app.bho_search,
+        "Search browser helper extensions, publishers, DLL paths, or CLSIDs...",
+        context.callback(|s: Rc<str>| Message::BhoSearchChanged(s.to_string())),
+        chips,
+        "Enumerating Browser Helper Objects (BHO)...",
+        "No browser helper extensions match the active filter.",
+    )
+}
+
+fn count_entries(
+    all: &[StartupEntryItem],
+    predicate: impl Fn(&StartupEntryItem) -> bool,
+) -> (usize, usize, usize, usize) {
     let mut total = 0usize;
     let mut enabled = 0usize;
     let mut disabled = 0usize;
     let mut linked = 0usize;
     for s in all {
-        let is_svc = s.kind == StartupKind::WindowsService;
-        if is_svc != only_services {
+        if !predicate(s) {
             continue;
         }
         total += 1;
@@ -127,6 +226,150 @@ fn chip_button(label: &str, active: bool, on_click: Callback<()>) -> View {
         .into()
 }
 
+fn build_startup_context_menu(
+    entry: &StartupEntryItem,
+    lang: bcu_core::UiLang,
+    sender: LocalSender<Message>,
+) -> Menu {
+    let id = entry.id.clone();
+    let has_exe = entry.command_file_path.is_some();
+    let has_link = entry.shortcut_path.is_some()
+        || entry.registry_path.is_some()
+        || entry.kind == StartupKind::ScheduledTask;
+    let has_cmd = !entry.command.trim().is_empty();
+    let can_move_reg = entry.kind == StartupKind::StartupFolder;
+    let can_all_users = matches!(
+        entry.kind,
+        StartupKind::RunRegistry | StartupKind::RunOnceRegistry | StartupKind::StartupFolder
+    );
+
+    let items = vec![
+        if has_exe {
+            MenuItem::item(
+                "open_exe",
+                tr(lang, "Open executable location", "Abrir ubicación del ejecutable"),
+            )
+        } else {
+            MenuItem::disabled(
+                "open_exe",
+                tr(lang, "Open executable location", "Abrir ubicación del ejecutable"),
+            )
+        },
+        if has_link {
+            MenuItem::item(
+                "open_link",
+                tr(lang, "Open link / entry location", "Abrir ubicación del enlace"),
+            )
+        } else {
+            MenuItem::disabled(
+                "open_link",
+                tr(lang, "Open link / entry location", "Abrir ubicación del enlace"),
+            )
+        },
+        if has_cmd {
+            MenuItem::item("run_cmd", tr(lang, "Run command", "Ejecutar comando"))
+        } else {
+            MenuItem::disabled("run_cmd", tr(lang, "Run command", "Ejecutar comando"))
+        },
+        MenuItem::separator("sep1"),
+        MenuItem::item(
+            "copy",
+            tr(lang, "Copy to clipboard", "Copiar al portapapeles"),
+        ),
+        MenuItem::item(
+            "backup",
+            tr(lang, "Create backup...", "Crear copia de seguridad..."),
+        ),
+        MenuItem::separator("sep2"),
+        if can_move_reg {
+            MenuItem::item(
+                "move_reg",
+                tr(lang, "Move to registry...", "Mover al registro..."),
+            )
+        } else {
+            MenuItem::disabled(
+                "move_reg",
+                tr(lang, "Move to registry...", "Mover al registro..."),
+            )
+        },
+        if can_all_users {
+            MenuItem::item(
+                "toggle_all_users",
+                if entry.all_users {
+                    tr(
+                        lang,
+                        "✓ Run for all users",
+                        "✓ Ejecutar para todos los usuarios",
+                    )
+                } else {
+                    tr(
+                        lang,
+                        "Run for all users",
+                        "Ejecutar para todos los usuarios",
+                    )
+                },
+            )
+        } else {
+            MenuItem::disabled(
+                "toggle_all_users",
+                tr(
+                    lang,
+                    "Run for all users",
+                    "Ejecutar para todos los usuarios",
+                ),
+            )
+        },
+        MenuItem::separator("sep3"),
+        MenuItem::item(
+            "toggle_enabled",
+            if !entry.disabled {
+                tr(lang, "✓ Enabled", "✓ Habilitado")
+            } else {
+                tr(lang, "Enabled", "Habilitado")
+            },
+        ),
+        if !entry.is_protected {
+            MenuItem::item("delete", tr(lang, "Delete", "Eliminar"))
+        } else {
+            MenuItem::disabled("delete", tr(lang, "Delete (Protected)", "Eliminar (Protegido)"))
+        },
+    ];
+
+    Menu::new(items, move |key: Key| {
+        if let Some(action) = key_to_str(&key) {
+            let _ = sender.send(Message::StartupContextAction {
+                id: id.clone(),
+                action: action.to_string(),
+            });
+        }
+    })
+}
+
+fn sort_header_btn(
+    label: &str,
+    col: StartupSortColumn,
+    active_col: StartupSortColumn,
+    asc: bool,
+    on_click: Callback<()>,
+) -> Button {
+    let text = if active_col == col {
+        format!("{label} {}", if asc { "▲" } else { "▼" })
+    } else {
+        label.to_string()
+    };
+    Button::new()
+        .style(ButtonStyle::Subtle)
+        .horizontal_alignment(HorizontalAlignment::Stretch)
+        .padding(Thickness::xy(6.0, 4.0))
+        .content(
+            TextBlock::new()
+                .text(text)
+                .font_size(12.0)
+                .font_weight(FontWeight::SEMI_BOLD),
+        )
+        .on_click(on_click)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_entries_page(
     app: &BulkUninstallerApp,
@@ -146,6 +389,7 @@ fn render_entries_page(
     loading_msg: &str,
     empty_msg: &str,
 ) -> View {
+    let lang = app.settings.language;
     let shown_count = snapshot.len();
     let header = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
@@ -166,8 +410,16 @@ fn render_entries_page(
             StackPanel::new()
                 .grid_column(1)
                 .orientation(Orientation::Horizontal)
-                .spacing(8.0)
+                .spacing(12.0)
+                .vertical_alignment(VerticalAlignment::Center)
                 .children((
+                    ToggleSwitch::new()
+                        .off_content(tr(lang, "Protected hidden", "Protegidos ocultos"))
+                        .on_content(tr(lang, "Showing protected", "Mostrando protegidos"))
+                        .is_on(app.show_protected_startups)
+                        .on_toggled(
+                            context.callback(Message::ToggleShowProtectedStartups),
+                        ),
                     ProgressRing::new()
                         .width(18.0)
                         .height(18.0)
@@ -199,36 +451,99 @@ fn render_entries_page(
                 .children(filter_chips),
         ));
 
+    let sort_header = Border::new()
+        .padding(Thickness::xy(10.0, 2.0))
+        .background(Color::argb(26, 255, 255, 255))
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+        .corner_radius(CornerRadius::new(6.0, 6.0, 0.0, 0.0))
+        .content(
+            Grid::new()
+                .columns([
+                    GridLength::Star(2.2),
+                    GridLength::Pixel(110.0),
+                    GridLength::Star(1.3),
+                    GridLength::Star(1.4),
+                    GridLength::Pixel(230.0),
+                ])
+                .column_spacing(8.0)
+                .children((
+                    sort_header_btn(
+                        tr(lang, "Name", "Nombre"),
+                        StartupSortColumn::Name,
+                        app.startup_sort_col,
+                        app.startup_sort_asc,
+                        context.message(Message::SortStartupBy(StartupSortColumn::Name)),
+                    )
+                    .grid_column(0),
+                    sort_header_btn(
+                        tr(lang, "Enabled", "Habilitado"),
+                        StartupSortColumn::Enabled,
+                        app.startup_sort_col,
+                        app.startup_sort_asc,
+                        context.message(Message::SortStartupBy(StartupSortColumn::Enabled)),
+                    )
+                    .grid_column(1),
+                    sort_header_btn(
+                        tr(lang, "Publisher", "Editor"),
+                        StartupSortColumn::Publisher,
+                        app.startup_sort_col,
+                        app.startup_sort_asc,
+                        context.message(Message::SortStartupBy(StartupSortColumn::Publisher)),
+                    )
+                    .grid_column(2),
+                    sort_header_btn(
+                        tr(lang, "Location / Command", "Ubicación / Comando"),
+                        StartupSortColumn::Location,
+                        app.startup_sort_col,
+                        app.startup_sort_asc,
+                        context.message(Message::SortStartupBy(StartupSortColumn::Location)),
+                    )
+                    .grid_column(3),
+                    TextBlock::new()
+                        .grid_column(4)
+                        .text(tr(lang, "Actions", "Acciones"))
+                        .font_size(12.0)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .horizontal_alignment(HorizontalAlignment::Right)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )),
+        );
+
     let rows_content: View = if is_scanning && total_count == 0 {
-        Border::new()
-            .padding(Thickness::xy(16.0, 24.0))
-            .content(
-                StackPanel::new()
-                    .orientation(Orientation::Horizontal)
-                    .spacing(10.0)
-                    .children((
-                        ProgressRing::new().width(20.0).height(20.0).is_active(true),
-                        TextBlock::new()
-                            .text(loading_msg)
-                            .vertical_alignment(VerticalAlignment::Center),
-                    )),
-            )
+        Grid::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center)
+                .spacing(12.0)
+                .children((
+                    ProgressRing::new().width(24.0).height(24.0).is_active(true),
+                    TextBlock::new()
+                        .text(loading_msg)
+                        .font_size(14.0)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )),))
             .into()
     } else if shown_count == 0 {
-        Border::new()
-            .padding(Thickness::xy(16.0, 20.0))
-            .content(
-                TextBlock::new()
-                    .text(empty_msg)
-                    .foreground(Color::argb(180, 200, 200, 200)),
-            )
+        Grid::new()
+            .horizontal_alignment(HorizontalAlignment::Stretch)
+            .vertical_alignment(VerticalAlignment::Stretch)
+            .children((TextBlock::new()
+                .text(empty_msg)
+                .font_size(13.5)
+                .foreground(Color::argb(185, 210, 210, 210))
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .vertical_alignment(VerticalAlignment::Center),))
             .into()
     } else {
         let sender = context.sender();
         let selected_id = app.startup_selected_id.clone();
 
         let virtual_rows = VirtualSource::new(
-            snapshot_rev,
+            snapshot_rev ^ ((lang as u64) << 60),
             shown_count,
             {
                 let snap = Rc::clone(&snapshot);
@@ -240,41 +555,23 @@ fn render_entries_page(
                     let entry = &snap[idx];
                     let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
                     let row_bg = if is_selected {
-                        Color::argb(45, 31, 111, 235)
+                        Color::argb(55, 31, 111, 235)
                     } else if entry.disabled {
                         Color::argb(14, 148, 163, 184)
                     } else if entry.is_protected {
-                        Color::argb(24, 234, 179, 8)
+                        Color::argb(26, 234, 179, 8)
                     } else {
                         Color::argb(22, 255, 255, 255)
                     };
 
-                    let mut pills: Vec<View> = vec![
-                        Border::new()
-                            .padding(Thickness::xy(7.0, 2.0))
-                            .corner_radius(CornerRadius::uniform(4.0))
-                            .background(Color::argb(55, 31, 111, 235))
-                            .content(TextBlock::new().text(entry.kind.label()).font_size(11.0))
-                            .into(),
-                    ];
-
+                    let mut pills: Vec<View> = Vec::new();
                     if entry.all_users {
                         pills.push(
                             Border::new()
-                                .padding(Thickness::xy(6.0, 2.0))
+                                .padding(Thickness::xy(5.0, 1.0))
                                 .corner_radius(CornerRadius::uniform(4.0))
                                 .background(Color::argb(45, 139, 92, 246))
-                                .content(TextBlock::new().text("All Users").font_size(11.0))
-                                .into(),
-                        );
-                    }
-                    if entry.disabled {
-                        pills.push(
-                            Border::new()
-                                .padding(Thickness::xy(6.0, 2.0))
-                                .corner_radius(CornerRadius::uniform(4.0))
-                                .background(Color::argb(65, 148, 163, 184))
-                                .content(TextBlock::new().text("Disabled").font_size(11.0))
+                                .content(TextBlock::new().text("All Users").font_size(10.5))
                                 .into(),
                         );
                     }
@@ -286,40 +583,40 @@ fn render_entries_page(
                         };
                         pills.push(
                             Border::new()
-                                .padding(Thickness::xy(6.0, 2.0))
+                                .padding(Thickness::xy(5.0, 1.0))
                                 .corner_radius(CornerRadius::uniform(4.0))
                                 .background(svc_bg)
-                                .content(TextBlock::new().text(svc_txt).font_size(11.0))
+                                .content(TextBlock::new().text(svc_txt).font_size(10.5))
                                 .into(),
                         );
                     }
                     if entry.is_protected {
                         pills.push(
                             Border::new()
-                                .padding(Thickness::xy(6.0, 2.0))
+                                .padding(Thickness::xy(5.0, 1.0))
                                 .corner_radius(CornerRadius::uniform(4.0))
                                 .background(Color::argb(70, 234, 179, 8))
-                                .content(TextBlock::new().text("Protected").font_size(11.0))
+                                .content(TextBlock::new().text("Protected").font_size(10.5))
                                 .into(),
                         );
                     }
                     if let Some(parent_name) = entry.parent_app_name.as_deref() {
                         pills.push(
                             Border::new()
-                                .padding(Thickness::xy(6.0, 2.0))
+                                .padding(Thickness::xy(5.0, 1.0))
                                 .corner_radius(CornerRadius::uniform(4.0))
                                 .background(Color::argb(65, 46, 160, 67))
                                 .content(
                                     TextBlock::new()
                                         .text(format!("App: {parent_name}"))
-                                        .font_size(11.0),
+                                        .font_size(10.5),
                                 )
                                 .into(),
                         );
                     }
 
                     let mut buttons: Vec<View> = Vec::new();
-                    if entry.kind != StartupKind::BrowserHelper {
+                    {
                         let id_tog = entry.id.clone();
                         let s_tog = sender.clone();
                         buttons.push(
@@ -374,21 +671,27 @@ fn render_entries_page(
                         );
                     }
 
-                    let title_row = StackPanel::new()
-                        .orientation(Orientation::Horizontal)
-                        .spacing(8.0)
-                        .children(
-                            std::iter::once(
-                                TextBlock::new()
-                                    .text(&entry.program_name)
-                                    .font_size(14.0)
-                                    .font_weight(FontWeight::SEMI_BOLD)
-                                    .vertical_alignment(VerticalAlignment::Center)
-                                    .into(),
-                            )
-                            .chain(pills)
-                            .collect::<Vec<View>>(),
+                    let status_pill = Border::new()
+                        .padding(Thickness::xy(8.0, 2.0))
+                        .corner_radius(CornerRadius::uniform(4.0))
+                        .horizontal_alignment(HorizontalAlignment::Left)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .background(if entry.disabled {
+                            Color::argb(55, 148, 163, 184)
+                        } else {
+                            Color::argb(65, 46, 160, 67)
+                        })
+                        .content(
+                            TextBlock::new()
+                                .text(if entry.disabled { "Disabled" } else { "Enabled" })
+                                .font_size(11.5),
                         );
+
+                    let publisher_txt = if entry.publisher.trim().is_empty() {
+                        "—"
+                    } else {
+                        entry.publisher.as_str()
+                    };
 
                     let subtitle = if entry.command.is_empty() {
                         entry.location_display.clone()
@@ -396,45 +699,90 @@ fn render_entries_page(
                         format!("{}  •  {}", entry.location_display, entry.command)
                     };
 
+                    let id_sel = entry.id.clone();
+                    let s_sel = sender.clone();
+                    let row_menu = build_startup_context_menu(entry, lang, sender.clone());
+
                     Border::new()
-                        .height(62.0)
-                        .margin(Thickness::new(0.0, 0.0, 0.0, 6.0))
-                        .padding(Thickness::xy(10.0, 7.0))
-                        .corner_radius(CornerRadius::uniform(6.0))
+                        .height(58.0)
+                        .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
+                        .padding(Thickness::xy(10.0, 6.0))
+                        .corner_radius(CornerRadius::uniform(5.0))
                         .background(row_bg)
+                        .on_pointer_pressed(move |ev: PointerEventInfo| {
+                            if ev.is_left_button_pressed || ev.is_right_button_pressed {
+                                let _ = s_sel.send(Message::SelectStartup(id_sel.clone()));
+                            }
+                        })
                         .content(
                             Grid::new()
-                                .columns([GridLength::STAR, GridLength::Auto])
-                                .column_spacing(10.0)
+                                .columns([
+                                    GridLength::Star(2.2),
+                                    GridLength::Pixel(110.0),
+                                    GridLength::Star(1.3),
+                                    GridLength::Star(1.4),
+                                    GridLength::Pixel(230.0),
+                                ])
+                                .column_spacing(8.0)
                                 .children((
                                     StackPanel::new()
                                         .grid_column(0)
-                                        .spacing(3.0)
-                                        .children((
-                                            title_row,
-                                            TextBlock::new()
-                                                .text(subtitle)
-                                                .font_size(12.0)
-                                                .foreground(Color::argb(185, 205, 205, 205))
-                                                .text_trimming(TextTrimming::CharacterEllipsis),
-                                        )),
-                                    StackPanel::new()
-                                        .grid_column(1)
-                                        .orientation(Orientation::Horizontal)
-                                        .spacing(6.0)
                                         .vertical_alignment(VerticalAlignment::Center)
+                                        .spacing(2.0)
+                                        .children((
+                                            TextBlock::new()
+                                                .text(&entry.program_name)
+                                                .font_size(13.5)
+                                                .font_weight(FontWeight::SEMI_BOLD)
+                                                .text_trimming(TextTrimming::CharacterEllipsis),
+                                            StackPanel::new()
+                                                .orientation(Orientation::Horizontal)
+                                                .spacing(5.0)
+                                                .children(pills),
+                                        )),
+                                    Border::new()
+                                        .grid_column(1)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .content(status_pill),
+                                    TextBlock::new()
+                                        .grid_column(2)
+                                        .text(publisher_txt)
+                                        .font_size(12.5)
+                                        .foreground(Color::argb(215, 225, 225, 230))
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .text_trimming(TextTrimming::CharacterEllipsis),
+                                    TextBlock::new()
+                                        .grid_column(3)
+                                        .text(subtitle)
+                                        .font_size(12.0)
+                                        .foreground(Color::argb(185, 200, 205, 212))
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .text_trimming(TextTrimming::CharacterEllipsis),
+                                    StackPanel::new()
+                                        .grid_column(4)
+                                        .orientation(Orientation::Horizontal)
+                                        .horizontal_alignment(HorizontalAlignment::Right)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .spacing(5.0)
                                         .children(buttons),
                                 )),
                         )
+                        .menu(row_menu)
                 }
             },
         );
 
-        ScrollView::new()
-            .content_orientation(ScrollingContentOrientation::Vertical)
-            .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
-            .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
-            .content(ItemsRepeater::new().virtual_source(virtual_rows))
+        Grid::new()
+            .rows([GridLength::Auto, GridLength::STAR])
+            .children((
+                Border::new().grid_row(0).content(sort_header),
+                ScrollView::new()
+                    .grid_row(1)
+                    .content_orientation(ScrollingContentOrientation::Vertical)
+                    .horizontal_scroll_bar_visibility(ScrollingScrollBarVisibility::Hidden)
+                    .vertical_scroll_bar_visibility(ScrollingScrollBarVisibility::Visible)
+                    .content(ItemsRepeater::new().virtual_source(virtual_rows)),
+            ))
             .into()
     };
 
