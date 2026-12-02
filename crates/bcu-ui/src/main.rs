@@ -52,100 +52,18 @@ impl Component for BulkUninstallerApp {
                 }),
         );
         context.on_window_size(context.callback(Message::WindowResized));
+        context.on_color_scheme(context.callback(Message::ColorSchemeChanged));
 
-        let apps_view: View = if self.section == NavSection::Applications {
-            let v = self.view_applications_page(context);
-            *self.cached_page_apps.borrow_mut() = Some(v.clone());
-            v
-        } else {
-            self.cached_page_apps
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| Border::new().into())
-        };
-        let startup_view: View = if self.section == NavSection::Startup {
-            let v = build_startup_page(self, context);
-            *self.cached_page_startup.borrow_mut() = Some(v.clone());
-            v
-        } else {
-            self.cached_page_startup
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| Border::new().into())
-        };
-        let services_view: View = if self.section == NavSection::Services {
-            let v = build_services_page(self, context);
-            *self.cached_page_services.borrow_mut() = Some(v.clone());
-            v
-        } else {
-            self.cached_page_services
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| Border::new().into())
-        };
-        let leftovers_view: View = if self.section == NavSection::Leftovers {
-            let v = build_leftovers_page(self, context);
-            *self.cached_page_leftovers.borrow_mut() = Some(v.clone());
-            v
-        } else {
-            self.cached_page_leftovers
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| Border::new().into())
-        };
-        let settings_view: View = if self.section == NavSection::Settings {
-            let v = self.view_placeholder_page(
+        let page_content: View = match self.section {
+            NavSection::Applications => self.view_applications_page(context),
+            NavSection::Startup => build_startup_page(self, context),
+            NavSection::Services => build_services_page(self, context),
+            NavSection::Leftovers => build_leftovers_page(self, context),
+            NavSection::Settings => self.view_placeholder_page(
                 "Settings & Detection",
                 "Phase 5: Full BCU 7-tab settings panel, portable mode, and optional ratings/telemetry preferences.",
-            );
-            *self.cached_page_settings.borrow_mut() = Some(v.clone());
-            v
-        } else {
-            self.cached_page_settings
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| Border::new().into())
+            ),
         };
-
-        let page_content: View = Grid::new()
-            .keyed_children([
-                keyed(
-                    "page_apps",
-                    Border::new()
-                        .opacity(if self.section == NavSection::Applications { 1.0 } else { 0.0 })
-                        .is_hit_test_visible(self.section == NavSection::Applications)
-                        .content(apps_view),
-                ),
-                keyed(
-                    "page_startup",
-                    Border::new()
-                        .opacity(if self.section == NavSection::Startup { 1.0 } else { 0.0 })
-                        .is_hit_test_visible(self.section == NavSection::Startup)
-                        .content(startup_view),
-                ),
-                keyed(
-                    "page_services",
-                    Border::new()
-                        .opacity(if self.section == NavSection::Services { 1.0 } else { 0.0 })
-                        .is_hit_test_visible(self.section == NavSection::Services)
-                        .content(services_view),
-                ),
-                keyed(
-                    "page_leftovers",
-                    Border::new()
-                        .opacity(if self.section == NavSection::Leftovers { 1.0 } else { 0.0 })
-                        .is_hit_test_visible(self.section == NavSection::Leftovers)
-                        .content(leftovers_view),
-                ),
-                keyed(
-                    "page_settings",
-                    Border::new()
-                        .opacity(if self.section == NavSection::Settings { 1.0 } else { 0.0 })
-                        .is_hit_test_visible(self.section == NavSection::Settings)
-                        .content(settings_view),
-                ),
-            ])
-            .into();
 
         let nav = NavigationView::new()
             .pane_title("Bulk Uninstaller RS")
@@ -188,7 +106,7 @@ impl Component for BulkUninstallerApp {
             }))
             .content(page_content);
 
-        let shell = Grid::new()
+        let shell_grid = Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
             .children((
                 Border::new()
@@ -196,6 +114,17 @@ impl Component for BulkUninstallerApp {
                     .content(build_menu_bar(self, context)),
                 Border::new().grid_row(1).content(nav),
             ));
+
+        let shell: View = if self.use_mica {
+            shell_grid.into()
+        } else {
+            let bg = if self.color_scheme == ColorScheme::Light {
+                Color::argb(255, 243, 243, 243)
+            } else {
+                Color::argb(255, 32, 32, 34)
+            };
+            Border::new().background(bg).content(shell_grid).into()
+        };
 
         let framed = context.window_frame("Bulk Uninstaller RS", shell);
         attach_active_dialog(framed, self, context)

@@ -76,7 +76,7 @@ pub fn build_menu_bar(app: &BulkUninstallerApp, context: &mut ViewContext<BulkUn
         ),
         MenuItem::item(
             "toggle_mica",
-            if app.use_mica { "✓ Translucent Mica backdrop" } else { "Translucent Mica backdrop" },
+            if app.use_mica { "✓ Mica window backdrop" } else { "Mica window backdrop" },
         ),
     ]);
 
