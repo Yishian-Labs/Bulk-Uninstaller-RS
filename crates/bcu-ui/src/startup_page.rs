@@ -320,21 +320,36 @@ fn sort_header_btn(
     asc: bool,
     on_click: Callback<()>,
 ) -> Button {
-    let text = if active_col == col {
-        format!("{label} {}", if asc { "▲" } else { "▼" })
+    let content: View = if active_col == col {
+        StackPanel::new()
+            .orientation(Orientation::Horizontal)
+            .spacing(5.0)
+            .children((
+                TextBlock::new()
+                    .text(label)
+                    .font_size(12.0)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .vertical_alignment(VerticalAlignment::Center),
+                FontIcon::new()
+                    .glyph(if asc { "\u{E70E}" } else { "\u{E70D}" })
+                    .font_size(10.0)
+                    .vertical_alignment(VerticalAlignment::Center),
+            ))
+            .into()
     } else {
-        label.to_string()
+        TextBlock::new()
+            .text(label)
+            .font_size(12.0)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .vertical_alignment(VerticalAlignment::Center)
+            .into()
     };
     Button::new()
         .style(ButtonStyle::Subtle)
         .horizontal_alignment(HorizontalAlignment::Stretch)
+        .horizontal_content_alignment(HorizontalAlignment::Left)
         .padding(Thickness::xy(6.0, 4.0))
-        .content(
-            TextBlock::new()
-                .text(text)
-                .font_size(12.0)
-                .font_weight(FontWeight::SEMI_BOLD),
-        )
+        .content(content)
         .on_click(on_click)
 }
 

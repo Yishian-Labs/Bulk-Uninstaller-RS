@@ -46,16 +46,35 @@ pub fn build_table_and_treemap(
         let w = col.width();
         total_table_w += w + 10.0;
         header_cols.push(GridLength::Pixel(w));
-        let arrow = if app.sort_col == col {
-            if app.sort_asc {
-                " ▲"
-            } else {
-                " ▼"
-            }
+        let label_txt = col.header_i18n(lang);
+        let header_content: View = if app.sort_col == col {
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(5.0)
+                .children((
+                    TextBlock::new()
+                        .text(label_txt)
+                        .font_weight(FontWeight::SEMI_BOLD)
+                        .text_trimming(TextTrimming::CharacterEllipsis)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    FontIcon::new()
+                        .glyph(if app.sort_asc {
+                            "\u{E70E}"
+                        } else {
+                            "\u{E70D}"
+                        })
+                        .font_size(10.0)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ))
+                .into()
         } else {
-            ""
+            TextBlock::new()
+                .text(label_txt)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .vertical_alignment(VerticalAlignment::Center)
+                .into()
         };
-        let label = format!("{}{arrow}", col.header_i18n(lang));
         header_cells.push(
             Button::new()
                 .grid_column(col_idx)
@@ -63,12 +82,7 @@ pub fn build_table_and_treemap(
                 .horizontal_alignment(HorizontalAlignment::Stretch)
                 .horizontal_content_alignment(HorizontalAlignment::Left)
                 .padding(Thickness::new(4.0, 2.0, 4.0, 2.0))
-                .content(
-                    TextBlock::new()
-                        .text(label)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .text_trimming(TextTrimming::CharacterEllipsis),
-                )
+                .content(header_content)
                 .on_click(context.message(Message::SortBy(col)))
                 .into(),
         );
@@ -103,7 +117,7 @@ pub fn build_table_and_treemap(
             let rows = Rc::clone(&table_rows);
             let snap = Rc::clone(&apps_snapshot);
             move |idx| match &rows[idx] {
-                TableRowEntry::GroupHeader(hdr) => Key::from(format!("grp:{hdr}")),
+                TableRowEntry::GroupHeader { key, .. } => Key::from(format!("grp:{key}")),
                 TableRowEntry::App(app_idx) => Key::from(snap[*app_idx].id.as_str()),
             }
         },
@@ -116,30 +130,81 @@ pub fn build_table_and_treemap(
             let sender = sender.clone();
 
             move |idx| match &rows[idx] {
-                TableRowEntry::GroupHeader(hdr) => {
+                TableRowEntry::GroupHeader {
+                    key,
+                    title,
+                    count,
+                    collapsed,
+                } => {
                     let hdr_bg = if is_dark {
-                        Color::argb(28, 255, 255, 255)
+                        Color::argb(26, 255, 255, 255)
                     } else {
-                        Color::argb(24, 15, 23, 42)
+                        Color::argb(22, 15, 23, 42)
                     };
                     let hdr_fg = if is_dark {
-                        Color::argb(240, 147, 197, 253)
+                        Color::argb(245, 147, 197, 253)
                     } else {
-                        Color::argb(240, 29, 78, 216)
+                        Color::argb(245, 29, 78, 216)
                     };
+                    let count_fg = if is_dark {
+                        Color::argb(175, 147, 197, 253)
+                    } else {
+                        Color::argb(175, 29, 78, 216)
+                    };
+                    let line_bg = if is_dark {
+                        Color::argb(85, 147, 197, 253)
+                    } else {
+                        Color::argb(85, 29, 78, 216)
+                    };
+                    let chevron = if *collapsed { "\u{E76C}" } else { "\u{E70D}" };
+                    let key_dbl = key.clone();
+                    let s_grp = sender.clone();
+
                     Border::new()
+                        .width(total_table_w)
                         .height(32.0)
-                        .padding(Thickness::new(12.0, 4.0, 8.0, 2.0))
+                        .padding(Thickness::new(10.0, 2.0, 14.0, 2.0))
                         .background(hdr_bg)
                         .border_brush(ThemeBrush::CardStroke)
                         .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                        .on_double_tapped(move || {
+                            let _ = s_grp.send(Message::ToggleGroupCollapsed(key_dbl.clone()));
+                        })
                         .content(
-                            TextBlock::new()
-                                .text(hdr.as_str())
-                                .font_size(12.5)
-                                .font_weight(FontWeight::BOLD)
-                                .foreground(hdr_fg)
-                                .vertical_alignment(VerticalAlignment::Center),
+                            Grid::new()
+                                .columns([
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::Auto,
+                                    GridLength::STAR,
+                                ])
+                                .column_spacing(8.0)
+                                .children((
+                                    FontIcon::new()
+                                        .grid_column(0)
+                                        .glyph(chevron)
+                                        .font_size(10.0)
+                                        .foreground(hdr_fg)
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new()
+                                        .grid_column(1)
+                                        .text(title.as_str())
+                                        .font_size(12.5)
+                                        .font_weight(FontWeight::BOLD)
+                                        .foreground(hdr_fg)
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                    TextBlock::new()
+                                        .grid_column(2)
+                                        .text(format!("({count})"))
+                                        .font_size(11.5)
+                                        .foreground(count_fg)
+                                        .vertical_alignment(VerticalAlignment::Center),
+                                    Border::new()
+                                        .grid_column(3)
+                                        .height(1.0)
+                                        .vertical_alignment(VerticalAlignment::Center)
+                                        .background(line_bg),
+                                )),
                         )
                 }
                 TableRowEntry::App(app_idx) => {

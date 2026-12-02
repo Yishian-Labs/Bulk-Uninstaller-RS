@@ -665,13 +665,14 @@ pub fn build_settings_page(
     };
 
     Grid::new()
+        .margin(Thickness::new(14.0, 8.0, 14.0, 12.0))
         .rows([GridLength::Auto, GridLength::STAR])
         .row_spacing(12.0)
         .children((
             Border::new().grid_row(0).content(header),
             ScrollViewer::new()
                 .grid_row(1)
-                .content(StackPanel::new().margin(Thickness::new(0.0, 0.0, 14.0, 12.0)).children((body,))),
+                .content(StackPanel::new().margin(Thickness::new(0.0, 0.0, 0.0, 4.0)).children((body,))),
         ))
         .into()
 }

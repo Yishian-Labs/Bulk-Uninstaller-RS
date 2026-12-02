@@ -3,11 +3,11 @@
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
     discover_installed_apps_progressive, export_apps_xml, export_batch_script, export_store_ps1,
-    format_clipboard_template, format_kb, sort_app_indices, system_prefers_dark_mode, tr_key,
-    win32, AppEntry, AppField, AppSettings, BasicFilterState, ComparisonMethod, ConfidenceLevel,
-    DiscoveryConfig, DoubleClickAction, Filter, FilterCondition, FilterPreset, RowCategoryColor,
-    SavedWindowPlacement, SortColumn, ThemePreference, TreemapRect, UninstallList,
-    UninstallerType, YesNoAsk,
+    format_clipboard_template, format_kb, sort_app_indices_with_groups,
+    system_prefers_dark_mode, tr_key, win32, AppEntry, AppField, AppSettings, BasicFilterState,
+    ComparisonMethod, ConfidenceLevel, DiscoveryConfig, DoubleClickAction, Filter, FilterCondition,
+    FilterPreset, RowCategoryColor, SavedWindowPlacement, SortColumn, ThemePreference,
+    TreemapRect, UninstallList, UninstallerType, YesNoAsk,
 };
 use bcu_core::junk::{
     delete_junk_nodes, export_junk_reg_backup, JunkCleanupReport, JunkManager, JunkNode,
@@ -99,7 +99,12 @@ pub enum ActiveDialog {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TableRowEntry {
-    GroupHeader(String),
+    GroupHeader {
+        key: String,
+        title: String,
+        count: usize,
+        collapsed: bool,
+    },
     App(usize),
 }
 
@@ -267,6 +272,7 @@ pub enum Message {
     DeselectAll,
     InvertSelection,
     SortBy(SortColumn),
+    ToggleGroupCollapsed(String),
 
     // Basic filter & sidebar controls
     SearchTextChanged(String),
@@ -427,6 +433,7 @@ pub struct BulkUninstallerApp {
     pub primary_selected_id: Option<String>,
     pub sort_col: SortColumn,
     pub sort_asc: bool,
+    pub collapsed_groups: HashSet<String>,
 
     pub basic_filter: BasicFilterState,
     pub advanced_mode: bool,
@@ -569,6 +576,7 @@ impl BulkUninstallerApp {
             primary_selected_id: None,
             sort_col: SortColumn::Name,
             sort_asc: true,
+            collapsed_groups: HashSet::new(),
             basic_filter: BasicFilterState {
                 show_win_features: settings.discovery.scan_win_features,
                 show_updates: settings.discovery.scan_win_updates,
@@ -690,7 +698,7 @@ impl BulkUninstallerApp {
     pub fn scroll_to_app_in_table(&self, id: &str) {
         if let Some(row_pos) = self.table_rows_snapshot.iter().position(|r| match r {
             TableRowEntry::App(app_idx) => self.filtered_apps_snapshot[*app_idx].id == id,
-            TableRowEntry::GroupHeader(_) => false,
+            TableRowEntry::GroupHeader { .. } => false,
         }) {
             let metrics = self.table_scroll_metrics.get();
             let row_h = 32.0_f64;
@@ -877,7 +885,15 @@ impl BulkUninstallerApp {
             .map(|(i, _)| i)
             .collect();
 
-        sort_app_indices(&mut self.filtered_indices, &self.apps, self.sort_col, self.sort_asc);
+        let lang = self.lang();
+        sort_app_indices_with_groups(
+            &mut self.filtered_indices,
+            &self.apps,
+            self.sort_col,
+            self.sort_asc,
+            self.settings.use_groups,
+            lang,
+        );
         let snap: Vec<AppEntry> = self
             .filtered_indices
             .iter()
@@ -889,39 +905,29 @@ impl BulkUninstallerApp {
             .collect();
 
         let mut rows = Vec::with_capacity(snap.len() + 32);
-        if self.settings.use_groups && self.sort_col == SortColumn::Name && !snap.is_empty() {
-            let mut last_hdr: Option<String> = None;
-            for (i, app) in snap.iter().enumerate() {
-                let ch = app
-                    .display_name
-                    .trim_start()
-                    .chars()
-                    .next()
-                    .unwrap_or('#');
-                let hdr = if ch.is_ascii_alphabetic() {
-                    ch.to_ascii_uppercase().to_string()
-                } else {
-                    "#".to_string()
-                };
-                if last_hdr.as_deref() != Some(hdr.as_str()) {
-                    rows.push(TableRowEntry::GroupHeader(hdr.clone()));
-                    last_hdr = Some(hdr);
+        if self.settings.use_groups && !snap.is_empty() {
+            let mut run_start = 0usize;
+            while run_start < snap.len() {
+                let gk = self.sort_col.group_key(&snap[run_start], lang);
+                let mut run_end = run_start + 1;
+                while run_end < snap.len()
+                    && self.sort_col.group_key(&snap[run_end], lang).key == gk.key
+                {
+                    run_end += 1;
                 }
-                rows.push(TableRowEntry::App(i));
-            }
-        } else if self.settings.use_groups && self.sort_col == SortColumn::Publisher && !snap.is_empty() {
-            let mut last_pub: Option<String> = None;
-            for (i, app) in snap.iter().enumerate() {
-                let p = if app.publisher.trim().is_empty() {
-                    "—".to_string()
-                } else {
-                    app.publisher.clone()
-                };
-                if last_pub.as_deref() != Some(p.as_str()) {
-                    rows.push(TableRowEntry::GroupHeader(p.clone()));
-                    last_pub = Some(p);
+                let collapsed = self.collapsed_groups.contains(&gk.key);
+                rows.push(TableRowEntry::GroupHeader {
+                    key: gk.key,
+                    title: gk.title,
+                    count: run_end - run_start,
+                    collapsed,
+                });
+                if !collapsed {
+                    for i in run_start..run_end {
+                        rows.push(TableRowEntry::App(i));
+                    }
                 }
-                rows.push(TableRowEntry::App(i));
+                run_start = run_end;
             }
         } else {
             for i in 0..snap.len() {
@@ -1191,6 +1197,13 @@ impl BulkUninstallerApp {
                 } else {
                     self.sort_col = col;
                     self.sort_asc = true;
+                    self.collapsed_groups.clear();
+                }
+                self.recompute_filtered();
+            }
+            Message::ToggleGroupCollapsed(key) => {
+                if !self.collapsed_groups.remove(&key) {
+                    self.collapsed_groups.insert(key);
                 }
                 self.recompute_filtered();
             }
@@ -2395,6 +2408,9 @@ impl BulkUninstallerApp {
             SettingOp::SingleInstance(v) => self.settings.single_instance = v,
             SettingOp::UseGroups(v) => {
                 self.settings.use_groups = v;
+                if !v {
+                    self.collapsed_groups.clear();
+                }
                 self.recompute_filtered();
             }
             SettingOp::DoubleClick(a) => self.settings.double_click_action = a,

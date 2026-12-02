@@ -26,8 +26,9 @@ pub use discovery::{
 pub use i18n::{resolve_effective_language_code, resolve_system_language_code, tr_fmt, tr_key};
 pub use lists::{
     export_apps_xml, export_batch_script, export_store_ps1, format_clipboard_template,
-    sort_app_indices, AppField, BasicFilterState, ComparisonMethod, Filter, FilterCondition,
-    FilterPreset, RowCategoryColor, SortColumn, UninstallList,
+    sort_app_indices, sort_app_indices_with_groups, AppField, AppGroupKey, BasicFilterState,
+    ComparisonMethod, Filter, FilterCondition, FilterPreset, RowCategoryColor, SortColumn,
+    UninstallList,
 };
 pub use model::{
     format_kb, AppEntry, CertificateInfo, CertificateStatus, ConfidenceLevel, DiscoveryConfig,
