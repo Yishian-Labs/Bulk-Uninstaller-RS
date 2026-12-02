@@ -3,9 +3,11 @@
 
 pub mod cache;
 pub mod discovery;
+pub mod junk;
 pub mod lists;
 pub mod metadata;
 pub mod model;
+pub mod startup;
 pub mod treemap;
 pub mod uninstaller;
 pub mod win32;

@@ -1,8 +1,9 @@
 //! Native WinUI 3 Modal Dialogs (`Properties`, `Edit Note`, `Advanced Clipboard`, `About`).
 
+use crate::leftovers_page::confidence_badge_style;
 use crate::state::{ActiveDialog, BulkUninstallerApp, Message};
 use bcu_core::uninstaller::{RestorePointsMode, TargetMatchResult, UninstallStatus};
-use bcu_core::{format_clipboard_template, format_kb};
+use bcu_core::{format_clipboard_template, format_kb, ConfidenceLevel};
 use std::rc::Rc;
 use windows_reactor::*;
 
@@ -893,6 +894,188 @@ pub fn attach_active_dialog(
                     .close_button_text("Hide")
                     .on_closed(context.callback(|_| Message::CloseDialog));
             }
+
+            root.content_dialog(dialog)
+        }
+        ActiveDialog::JunkReview => {
+            let sel_count = app.junk_nodes.iter().filter(|n| n.selected).count();
+            let sel_kb: u64 = app
+                .junk_nodes
+                .iter()
+                .filter(|n| n.selected)
+                .map(|n| n.size_kb())
+                .sum();
+
+            let rows: Vec<View> = app
+                .junk_nodes
+                .iter()
+                .enumerate()
+                .map(|(idx, node)| {
+                    let (conf_bg, conf_lbl) = confidence_badge_style(node.level());
+                    let detail = if node.size_kb() > 0 {
+                        format!(
+                            "{} • {} • {}",
+                            node.kind.type_label(),
+                            node.category,
+                            format_kb(node.size_kb())
+                        )
+                    } else {
+                        format!("{} • {}", node.kind.type_label(), node.category)
+                    };
+
+                    Border::new()
+                        .padding(Thickness::xy(8.0, 5.0))
+                        .corner_radius(CornerRadius::uniform(4.0))
+                        .background(Color::argb(20, 255, 255, 255))
+                        .content(
+                            Grid::new()
+                                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                                .column_spacing(6.0)
+                                .children((
+                                    CheckBox::new()
+                                        .grid_column(0)
+                                        .is_checked(node.selected)
+                                        .on_is_checked_changed(context.callback(
+                                            move |v: Option<bool>| {
+                                                Message::ToggleJunkSelected(idx, v.unwrap_or(false))
+                                            },
+                                        )),
+                                    StackPanel::new().grid_column(1).spacing(2.0).children((
+                                        StackPanel::new()
+                                            .orientation(Orientation::Horizontal)
+                                            .spacing(6.0)
+                                            .children((
+                                                Border::new()
+                                                    .padding(Thickness::xy(6.0, 1.0))
+                                                    .corner_radius(CornerRadius::uniform(4.0))
+                                                    .background(conf_bg)
+                                                    .content(
+                                                        TextBlock::new()
+                                                            .text(format!(
+                                                                "{conf_lbl} ({:+})",
+                                                                node.raw_score()
+                                                            ))
+                                                            .font_size(11.0),
+                                                    ),
+                                                TextBlock::new()
+                                                    .text(detail)
+                                                    .font_size(12.0)
+                                                    .font_weight(FontWeight::SEMI_BOLD),
+                                            )),
+                                        TextBlock::new()
+                                            .text(node.kind.display_target())
+                                            .font_size(11.0)
+                                            .foreground(Color::argb(190, 210, 210, 210))
+                                            .text_wrapping(TextWrapping::Wrap),
+                                    )),
+                                    Button::new()
+                                        .grid_column(2)
+                                        .content("Why?")
+                                        .on_click(context.message(Message::InspectJunkNode(idx))),
+                                )),
+                        )
+                        .into()
+                })
+                .collect();
+
+            let mut sections: Vec<View> = vec![
+                TextBlock::new()
+                    .text(format!(
+                        "{} leftover(s) found • {} selected ({})",
+                        app.junk_nodes.len(),
+                        sel_count,
+                        format_kb(sel_kb)
+                    ))
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .into(),
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(6.0)
+                    .children((
+                        Button::new()
+                            .content("VeryGood+")
+                            .on_click(context.message(Message::SelectJunkMinConfidence(
+                                ConfidenceLevel::VeryGood,
+                            ))),
+                        Button::new()
+                            .content("Good+")
+                            .on_click(context.message(Message::SelectJunkMinConfidence(
+                                ConfidenceLevel::Good,
+                            ))),
+                        Button::new()
+                            .content("All")
+                            .on_click(context.message(Message::SelectAllJunk(true))),
+                        Button::new()
+                            .content("None")
+                            .on_click(context.message(Message::SelectAllJunk(false))),
+                    ))
+                    .into(),
+                CheckBox::new()
+                    .content("Move deleted files to Recycle Bin (.reg backup saved automatically)")
+                    .is_checked(app.junk_move_to_trash)
+                    .on_is_checked_changed(context.callback(|v: Option<bool>| {
+                        Message::ToggleJunkMoveToTrash(v.unwrap_or(true))
+                    }))
+                    .into(),
+                ScrollViewer::new()
+                    .max_height(260.0)
+                    .content(StackPanel::new().spacing(4.0).children(rows))
+                    .into(),
+            ];
+
+            if let Some(inspected) = app
+                .junk_selected_detail_idx
+                .and_then(|i| app.junk_nodes.get(i))
+            {
+                let reasons: Vec<String> = inspected
+                    .confidence
+                    .parts
+                    .iter()
+                    .map(|p| format!("{:+} {}", p.points, p.reason))
+                    .collect();
+                sections.push(
+                    Border::new()
+                        .padding(Thickness::xy(8.0, 6.0))
+                        .corner_radius(CornerRadius::uniform(4.0))
+                        .background(Color::argb(24, 31, 111, 235))
+                        .content(
+                            TextBlock::new()
+                                .text(format!(
+                                    "[{}] {}",
+                                    inspected.scanner,
+                                    reasons.join("  •  ")
+                                ))
+                                .font_size(11.0)
+                                .text_wrapping(TextWrapping::Wrap),
+                        )
+                        .into(),
+                );
+            }
+
+            let title = if app.junk_title_context.is_empty() {
+                "Leftovers & Junk Review".to_string()
+            } else {
+                app.junk_title_context.clone()
+            };
+
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(title)
+                .primary_button_text(format!("Delete Selected ({sel_count})"))
+                .secondary_button_text("Export .reg...")
+                .close_button_text("Keep / Close")
+                .default_button(ContentDialogButton::Primary)
+                .content(
+                    StackPanel::new()
+                        .max_width(492.0)
+                        .spacing(8.0)
+                        .children(sections),
+                )
+                .on_closed(context.callback(|res: ContentDialogResult| match res {
+                    ContentDialogResult::Primary => Message::CleanSelectedJunk,
+                    ContentDialogResult::Secondary => Message::ExportJunkBackupFile,
+                    _ => Message::CloseDialog,
+                }));
 
             root.content_dialog(dialog)
         }

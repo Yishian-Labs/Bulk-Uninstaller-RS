@@ -1,15 +1,19 @@
 //! Bulk-Uninstaller-RS — Native WinUI 3 (`windows-reactor`) Desktop Application.
 
 mod dialogs;
+mod leftovers_page;
 mod menus;
 mod sidebar;
+mod startup_page;
 mod state;
 mod table_view;
 
 use bcu_core::format_kb;
 use dialogs::attach_active_dialog;
+use leftovers_page::build_leftovers_page;
 use menus::{build_command_bar, build_menu_bar};
 use sidebar::build_right_sidebar;
+use startup_page::build_startup_page;
 use state::{BulkUninstallerApp, Message, NavSection};
 use std::rc::Rc;
 use table_view::build_table_and_treemap;
@@ -45,14 +49,8 @@ impl Component for BulkUninstallerApp {
 
         let page_content: View = match self.section {
             NavSection::Applications => self.view_applications_page(context),
-            NavSection::Startup => self.view_placeholder_page(
-                "Startup Manager",
-                "Phase 4: Run/RunOnce, Startup folders, Scheduled Tasks (ITaskService), BHOs, and Windows Services (SCM).",
-            ),
-            NavSection::Leftovers => self.view_placeholder_page(
-                "Leftover & Program Files Cleaner",
-                "Phase 4: 22 JunkManager scanners, exact BCUninstaller confidence scoring, .reg backups, and Recycle Bin cleanup.",
-            ),
+            NavSection::Startup => build_startup_page(self, context),
+            NavSection::Leftovers => build_leftovers_page(self, context),
             NavSection::Settings => self.view_placeholder_page(
                 "Settings & Detection",
                 "Phase 5: Full BCU 7-tab settings panel, portable mode, and optional ratings/telemetry preferences.",

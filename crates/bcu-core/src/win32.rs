@@ -38,9 +38,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER,
-    HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_DWORD,
-    REG_EXPAND_SZ, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegEnumKeyExW, RegEnumValueW,
+    RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER,
+    HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WRITE, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
@@ -54,6 +55,7 @@ pub enum RegHive {
     LocalMachine,
     CurrentUser,
     Users,
+    ClassesRoot,
 }
 
 impl RegHive {
@@ -62,6 +64,7 @@ impl RegHive {
             Self::LocalMachine => HKEY_LOCAL_MACHINE,
             Self::CurrentUser => HKEY_CURRENT_USER,
             Self::Users => HKEY_USERS,
+            Self::ClassesRoot => HKEY_CLASSES_ROOT,
         }
     }
 
@@ -70,6 +73,7 @@ impl RegHive {
             Self::LocalMachine => "HKEY_LOCAL_MACHINE",
             Self::CurrentUser => "HKEY_CURRENT_USER",
             Self::Users => "HKEY_USERS",
+            Self::ClassesRoot => "HKEY_CLASSES_ROOT",
         }
     }
 }
@@ -95,6 +99,7 @@ impl RegView {
 pub enum RegValue {
     String(String),
     Dword(u32),
+    Binary(Vec<u8>),
     Other,
 }
 
@@ -110,7 +115,276 @@ impl RegValue {
         match self {
             Self::Dword(v) => Some(*v),
             Self::String(s) => s.trim().parse::<u32>().ok(),
-            Self::Other => None,
+            Self::Binary(_) | Self::Other => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Binary(b) => Some(b.as_slice()),
+            _ => None,
+        }
+    }
+}
+
+pub fn parse_reg_path(full_path: &str) -> Option<(RegHive, String)> {
+    let trimmed = full_path.trim().trim_matches('\\');
+    let (head, rest) = trimmed.split_once('\\')?;
+    let hive = match head.to_ascii_uppercase().as_str() {
+        "HKEY_LOCAL_MACHINE" | "HKLM" => RegHive::LocalMachine,
+        "HKEY_CURRENT_USER" | "HKCU" => RegHive::CurrentUser,
+        "HKEY_USERS" | "HKU" => RegHive::Users,
+        "HKEY_CLASSES_ROOT" | "HKCR" => RegHive::ClassesRoot,
+        _ => return None,
+    };
+    Some((hive, rest.to_string()))
+}
+
+pub fn reg_key_exists(hive: RegHive, subkey: &str, view: RegView) -> bool {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let status = unsafe {
+        RegOpenKeyExW(
+            hive.as_hkey(),
+            subkey_w.as_ptr(),
+            0,
+            view.sam_flags(),
+            &mut hkey,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        unsafe { RegCloseKey(hkey) };
+        true
+    } else {
+        false
+    }
+}
+
+pub fn reg_delete_tree(hive: RegHive, subkey: &str) -> Result<(), String> {
+    let subkey_w = to_wide(subkey);
+    let st = unsafe { RegDeleteTreeW(hive.as_hkey(), subkey_w.as_ptr()) };
+    if st == ERROR_SUCCESS || st == 2 /* ERROR_FILE_NOT_FOUND */ {
+        Ok(())
+    } else {
+        Err(format!(
+            "RegDeleteTreeW failed on {}\\{} (error {st})",
+            hive.prefix(),
+            subkey
+        ))
+    }
+}
+
+pub fn reg_delete_value(hive: RegHive, subkey: &str, value_name: &str) -> Result<(), String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let st = unsafe {
+        RegOpenKeyExW(
+            hive.as_hkey(),
+            subkey_w.as_ptr(),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if st == 2 {
+        return Ok(());
+    }
+    if st != ERROR_SUCCESS {
+        return Err(format!(
+            "RegOpenKeyExW(KEY_WRITE) failed on {}\\{} (error {st})",
+            hive.prefix(),
+            subkey
+        ));
+    }
+    let val_w = to_wide(value_name);
+    let dst = unsafe { RegDeleteValueW(hkey, val_w.as_ptr()) };
+    unsafe { RegCloseKey(hkey) };
+    if dst == ERROR_SUCCESS || dst == 2 {
+        Ok(())
+    } else {
+        Err(format!(
+            "RegDeleteValueW failed for '{}' in {}\\{} (error {dst})",
+            value_name,
+            hive.prefix(),
+            subkey
+        ))
+    }
+}
+
+pub fn reg_set_binary(
+    hive: RegHive,
+    subkey: &str,
+    value_name: &str,
+    data: &[u8],
+) -> Result<(), String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let st = unsafe {
+        RegCreateKeyExW(
+            hive.as_hkey(),
+            subkey_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if st != ERROR_SUCCESS {
+        return Err(format!(
+            "RegCreateKeyExW failed on {}\\{} (error {st})",
+            hive.prefix(),
+            subkey
+        ));
+    }
+    let val_w = to_wide(value_name);
+    let sst = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_w.as_ptr(),
+            0,
+            REG_BINARY,
+            data.as_ptr(),
+            data.len() as u32,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if sst == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("RegSetValueExW(REG_BINARY) failed (error {sst})"))
+    }
+}
+
+pub fn reg_set_dword(
+    hive: RegHive,
+    subkey: &str,
+    value_name: &str,
+    val: u32,
+) -> Result<(), String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let st = unsafe {
+        RegOpenKeyExW(
+            hive.as_hkey(),
+            subkey_w.as_ptr(),
+            0,
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if st != ERROR_SUCCESS {
+        return Err(format!(
+            "RegOpenKeyExW failed on {}\\{} (error {st})",
+            hive.prefix(),
+            subkey
+        ));
+    }
+    let val_w = to_wide(value_name);
+    let bytes = val.to_le_bytes();
+    let sst = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_w.as_ptr(),
+            0,
+            REG_DWORD,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if sst == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("RegSetValueExW(REG_DWORD) failed (error {sst})"))
+    }
+}
+
+pub fn reg_set_string(
+    hive: RegHive,
+    subkey: &str,
+    value_name: &str,
+    val: &str,
+) -> Result<(), String> {
+    let subkey_w = to_wide(subkey);
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let st = unsafe {
+        RegCreateKeyExW(
+            hive.as_hkey(),
+            subkey_w.as_ptr(),
+            0,
+            std::ptr::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            std::ptr::null(),
+            &mut hkey,
+            std::ptr::null_mut(),
+        )
+    };
+    if st != ERROR_SUCCESS {
+        return Err(format!("RegCreateKeyExW failed (error {st})"));
+    }
+    let val_w = to_wide(value_name);
+    let data_w = to_wide(val);
+    let sst = unsafe {
+        RegSetValueExW(
+            hkey,
+            val_w.as_ptr(),
+            0,
+            REG_SZ,
+            data_w.as_ptr().cast(),
+            (data_w.len() * 2) as u32,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if sst == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(format!("RegSetValueExW(REG_SZ) failed (error {sst})"))
+    }
+}
+
+/// Exports registry keys/values in `.reg` (`Windows Registry Editor Version 5.00`) backup format.
+pub fn export_reg_key_v5(hive: RegHive, subkey: &str, depth_limit: usize, out: &mut String) {
+    if out.is_empty() {
+        out.push_str("Windows Registry Editor Version 5.00\r\n\r\n");
+    }
+    if !reg_key_exists(hive, subkey, RegView::Default) {
+        return;
+    }
+    out.push_str(&format!("[{}\\{}]\r\n", hive.prefix(), subkey));
+    if let Some(vals) = read_reg_values_map(hive, subkey, RegView::Default) {
+        let mut sorted: Vec<_> = vals.into_values().collect();
+        sorted.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, val) in sorted {
+            let lhs = if name.is_empty() {
+                "@".to_string()
+            } else {
+                format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+            };
+            match val {
+                RegValue::String(s) => {
+                    let esc = s.replace('\\', "\\\\").replace('"', "\\\"");
+                    out.push_str(&format!("{lhs}=\"{esc}\"\r\n"));
+                }
+                RegValue::Dword(d) => {
+                    out.push_str(&format!("{lhs}=dword:{d:08x}\r\n"));
+                }
+                RegValue::Binary(bytes) => {
+                    let hex: Vec<String> = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                    out.push_str(&format!("{lhs}=hex:{}\r\n", hex.join(",")));
+                }
+                RegValue::Other => {}
+            }
+        }
+    }
+    out.push_str("\r\n");
+    if depth_limit > 0 {
+        for child in enum_reg_subkeys(hive, subkey, RegView::Default) {
+            let next = format!("{subkey}\\{child}");
+            export_reg_key_v5(hive, &next, depth_limit - 1, out);
         }
     }
 }
@@ -288,6 +562,7 @@ pub fn read_reg_values_map(
                     ]);
                     RegValue::Dword(v)
                 }
+                REG_BINARY => RegValue::Binary(data_buf[..data_len as usize].to_vec()),
                 _ => RegValue::Other,
             };
             map.insert(orig_name.to_ascii_lowercase(), (orig_name, val));

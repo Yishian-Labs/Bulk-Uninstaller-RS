@@ -3,8 +3,16 @@
 use bcu_core::{
     discover_installed_apps, export_batch_script, export_store_ps1, format_clipboard_template,
     format_kb, sort_app_indices, win32, AppEntry, AppField, BasicFilterState, ComparisonMethod,
-    DiscoveryConfig, Filter, FilterCondition, FilterPreset, RowCategoryColor, SortColumn,
-    UninstallList, UninstallerType,
+    ConfidenceLevel, DiscoveryConfig, Filter, FilterCondition, FilterPreset, RowCategoryColor,
+    SortColumn, UninstallList, UninstallerType,
+};
+use bcu_core::junk::{
+    delete_junk_nodes, export_junk_reg_backup, JunkCleanupReport, JunkManager, JunkNode,
+};
+use bcu_core::startup::{
+    assign_startup_entries, delete_startup_entry, discover_all_startups, discover_fast_startups,
+    open_startup_location, set_startup_enabled, toggle_service_state, StartupEntryItem,
+    StartupKind,
 };
 use bcu_core::uninstaller::{
     capture_window_under_cursor, find_related_entries, find_running_processes_for_apps,
@@ -56,6 +64,34 @@ pub enum ActiveDialog {
     TargetWindow,
     UninstallWizard,
     UninstallProgress,
+    JunkReview,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum StartupKindFilter {
+    #[default]
+    All,
+    RunAndFolders,
+    ScheduledTasks,
+    Services,
+    BrowserHelpers,
+}
+
+impl StartupKindFilter {
+    pub fn matches(self, kind: StartupKind) -> bool {
+        match self {
+            Self::All => true,
+            Self::RunAndFolders => matches!(
+                kind,
+                StartupKind::RunRegistry
+                    | StartupKind::RunOnceRegistry
+                    | StartupKind::StartupFolder
+            ),
+            Self::ScheduledTasks => kind == StartupKind::ScheduledTask,
+            Self::Services => kind == StartupKind::WindowsService,
+            Self::BrowserHelpers => kind == StartupKind::BrowserHelper,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -172,6 +208,33 @@ pub enum Message {
     ToggleSleepWhenFinished(bool),
     RetryFailedAsLoud,
     CloseProgressDialog,
+
+    // Phase 4: Startup Manager
+    RefreshStartups,
+    StartupScanCompleted(Vec<StartupEntryItem>, Vec<(String, bool)>),
+    StartupSearchChanged(String),
+    StartupKindFilterChanged(StartupKindFilter),
+    ToggleStartupEnabled(String),
+    ToggleServiceRunning { service_name: String, start: bool },
+    OpenStartupLoc(String),
+    DeleteStartupEntry(String),
+
+    // Phase 4: Junk & Leftover Cleaner
+    ScanOrphanLeftovers,
+    ScanAppsJunk { open_modal: bool },
+    JunkScanCompleted {
+        nodes: Vec<JunkNode>,
+        open_modal: bool,
+        title: String,
+    },
+    ToggleJunkSelected(usize, bool),
+    SelectJunkMinConfidence(ConfidenceLevel),
+    SelectAllJunk(bool),
+    ToggleJunkMoveToTrash(bool),
+    InspectJunkNode(usize),
+    OpenJunkLocation(usize),
+    ExportJunkBackupFile,
+    CleanSelectedJunk,
 }
 
 pub struct BulkUninstallerApp {
@@ -220,6 +283,22 @@ pub struct BulkUninstallerApp {
     pub progress_timer: Option<ComponentTimer>,
     pub last_run_was_simulated: bool,
     pub sleep_when_finished: bool,
+    pub last_uninstalled_apps: Vec<AppEntry>,
+
+    // Phase 4: Startup Manager & Junk Cleaner
+    pub startups: Vec<StartupEntryItem>,
+    pub startups_loaded: bool,
+    pub startups_scanning: bool,
+    pub startup_search: String,
+    pub startup_kind_filter: StartupKindFilter,
+    pub startup_selected_id: Option<String>,
+
+    pub junk_nodes: Vec<JunkNode>,
+    pub junk_scanning: bool,
+    pub junk_move_to_trash: bool,
+    pub junk_selected_detail_idx: Option<usize>,
+    pub junk_last_report: Option<JunkCleanupReport>,
+    pub junk_title_context: String,
 
     pub status_note: String,
     pub window_size: WindowSize,
@@ -266,6 +345,19 @@ impl BulkUninstallerApp {
             progress_timer: None,
             last_run_was_simulated: false,
             sleep_when_finished: false,
+            last_uninstalled_apps: Vec::new(),
+            startups: Vec::new(),
+            startups_loaded: false,
+            startups_scanning: false,
+            startup_search: String::new(),
+            startup_kind_filter: StartupKindFilter::All,
+            startup_selected_id: None,
+            junk_nodes: Vec::new(),
+            junk_scanning: false,
+            junk_move_to_trash: true,
+            junk_selected_detail_idx: None,
+            junk_last_report: None,
+            junk_title_context: String::new(),
             status_note: "Scanning Windows applications...".to_string(),
             window_size: WindowSize {
                 width: 1440.0,
@@ -359,7 +451,12 @@ impl BulkUninstallerApp {
 
     pub fn handle_message(&mut self, msg: Message, context: &windows_reactor::ComponentContext<Self>) {
         match msg {
-            Message::Navigate(sec) => self.section = sec,
+            Message::Navigate(sec) => {
+                self.section = sec;
+                if sec == NavSection::Startup && !self.startups_loaded && !self.startups_scanning {
+                    self.trigger_startup_scan(context);
+                }
+            }
             Message::StartScan => {
                 self.is_scanning = true;
                 self.status_note = "Refreshing application inventory...".to_string();
@@ -991,9 +1088,257 @@ impl BulkUninstallerApp {
             Message::CloseProgressDialog => {
                 let should_rescan =
                     !self.last_run_was_simulated && self.progress_snapshot.completed_count > 0;
+                let completed_ids: HashSet<String> = self
+                    .progress_snapshot
+                    .entries
+                    .iter()
+                    .filter(|e| e.status == UninstallStatus::Completed)
+                    .map(|e| e.id.clone())
+                    .collect();
+                let post_targets: Vec<AppEntry> = self
+                    .last_uninstalled_apps
+                    .iter()
+                    .filter(|a| completed_ids.contains(&a.id))
+                    .cloned()
+                    .collect();
+
                 self.dialog = ActiveDialog::None;
                 if should_rescan {
                     self.handle_message(Message::StartScan, context);
+                    if !post_targets.is_empty() {
+                        let title = if post_targets.len() == 1 {
+                            format!("Leftovers for {}", post_targets[0].display_name)
+                        } else {
+                            format!("Leftovers for {} uninstalled apps", post_targets.len())
+                        };
+                        self.trigger_junk_scan_for(post_targets, true, title, context);
+                    }
+                }
+            }
+
+            // Phase 4: Startup Manager
+            Message::RefreshStartups => self.trigger_startup_scan(context),
+            Message::StartupScanCompleted(items, app_flags) => {
+                self.startups_scanning = false;
+                self.startups_loaded = true;
+                let flag_map: HashMap<String, bool> = app_flags.into_iter().collect();
+                for app in &mut self.apps {
+                    if let Some(&v) = flag_map.get(&app.id) {
+                        app.has_startups = v;
+                    }
+                }
+                let total = items.len();
+                self.startups = items;
+                self.list_revision = self.list_revision.wrapping_add(1);
+                self.status_note = format!("Loaded {total} startup entries & services.");
+            }
+            Message::StartupSearchChanged(s) => self.startup_search = s,
+            Message::StartupKindFilterChanged(f) => self.startup_kind_filter = f,
+            Message::ToggleStartupEnabled(id) => {
+                self.startup_selected_id = Some(id.clone());
+                if let Some(entry) = self.startups.iter_mut().find(|e| e.id == id) {
+                    let target_enable = entry.disabled;
+                    match set_startup_enabled(entry, target_enable) {
+                        Ok(()) => {
+                            entry.disabled = !target_enable;
+                            self.status_note = format!(
+                                "{} '{}'",
+                                if target_enable { "Enabled" } else { "Disabled" },
+                                entry.program_name
+                            );
+                        }
+                        Err(e) => {
+                            self.status_note = format!("Toggle failed: {e}");
+                        }
+                    }
+                }
+            }
+            Message::ToggleServiceRunning { service_name, start } => {
+                match toggle_service_state(&service_name, start) {
+                    Ok(()) => {
+                        for entry in &mut self.startups {
+                            if entry.service_name.as_deref() == Some(service_name.as_str()) {
+                                entry.service_running = start;
+                            }
+                        }
+                        self.status_note = format!(
+                            "{} service '{}'",
+                            if start { "Started" } else { "Stopped" },
+                            service_name
+                        );
+                    }
+                    Err(e) => self.status_note = format!("Service control failed: {e}"),
+                }
+            }
+            Message::OpenStartupLoc(id) => {
+                if let Some(entry) = self.startups.iter().find(|e| e.id == id) {
+                    open_startup_location(entry);
+                }
+            }
+            Message::DeleteStartupEntry(id) => {
+                if let Some(idx) = self.startups.iter().position(|e| e.id == id) {
+                    let bdir = Self::backup_dir();
+                    match delete_startup_entry(&self.startups[idx], Some(&bdir)) {
+                        Ok(()) => {
+                            let name = self.startups[idx].program_name.clone();
+                            self.startups.remove(idx);
+                            self.status_note = format!(
+                                "Deleted startup entry '{name}' (backup saved if registry-backed)."
+                            );
+                        }
+                        Err(e) => {
+                            self.status_note = format!("Delete startup failed: {e}");
+                        }
+                    }
+                }
+            }
+
+            // Phase 4: Junk & Leftover Cleaner
+            Message::ScanOrphanLeftovers => {
+                if self.junk_scanning {
+                    return;
+                }
+                self.junk_scanning = true;
+                self.junk_last_report = None;
+                self.junk_selected_detail_idx = None;
+                self.status_note = "Scanning Program Files for orphaned leftovers...".to_string();
+                let all_apps = self.apps.clone();
+                context.spawn_background(move |_cancel| {
+                    let nodes = JunkManager::scan_program_files_orphans(&all_apps);
+                    Message::JunkScanCompleted {
+                        nodes,
+                        open_modal: false,
+                        title: "Program Files Orphan Folders".to_string(),
+                    }
+                });
+            }
+            Message::ScanAppsJunk { open_modal } => {
+                let targets: Vec<AppEntry> = self
+                    .effective_selected_apps(None)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                if targets.is_empty() {
+                    self.status_note = "Select at least one application to scan for leftovers.".to_string();
+                    return;
+                }
+                let title = if targets.len() == 1 {
+                    format!("Junk & Leftovers — {}", targets[0].display_name)
+                } else {
+                    format!("Junk & Leftovers — {} applications", targets.len())
+                };
+                self.trigger_junk_scan_for(targets, open_modal, title, context);
+            }
+            Message::JunkScanCompleted {
+                nodes,
+                open_modal,
+                title,
+            } => {
+                self.junk_scanning = false;
+                let count = nodes.len();
+                let pre_sel = nodes.iter().filter(|n| n.selected).count();
+                self.junk_nodes = nodes;
+                self.junk_selected_detail_idx = if count > 0 { Some(0) } else { None };
+                self.junk_title_context = title;
+                self.junk_last_report = None;
+                if count == 0 {
+                    self.status_note = "Junk scan complete: no leftover items found.".to_string();
+                } else {
+                    self.status_note = format!(
+                        "Found {count} leftover item(s) ({pre_sel} pre-selected by confidence)."
+                    );
+                    if open_modal {
+                        self.dialog = ActiveDialog::JunkReview;
+                    }
+                }
+            }
+            Message::ToggleJunkSelected(idx, val) => {
+                if let Some(node) = self.junk_nodes.get_mut(idx) {
+                    node.selected = val;
+                    self.junk_selected_detail_idx = Some(idx);
+                }
+            }
+            Message::SelectJunkMinConfidence(min_level) => {
+                for node in &mut self.junk_nodes {
+                    node.selected = node.level() >= min_level;
+                }
+            }
+            Message::SelectAllJunk(val) => {
+                for node in &mut self.junk_nodes {
+                    node.selected = val;
+                }
+            }
+            Message::ToggleJunkMoveToTrash(val) => self.junk_move_to_trash = val,
+            Message::InspectJunkNode(idx) => {
+                if idx < self.junk_nodes.len() {
+                    self.junk_selected_detail_idx = Some(idx);
+                }
+            }
+            Message::OpenJunkLocation(idx) => {
+                if let Some(node) = self.junk_nodes.get(idx) {
+                    match &node.kind {
+                        bcu_core::junk::JunkKind::FileSystem { path, .. } => {
+                            win32::reveal_in_explorer(path);
+                        }
+                        bcu_core::junk::JunkKind::RegistryKey { full_path }
+                        | bcu_core::junk::JunkKind::RegistryValue { full_path, .. } => {
+                            win32::open_in_regedit(full_path);
+                        }
+                        bcu_core::junk::JunkKind::Startup { entry } => open_startup_location(entry),
+                    }
+                }
+            }
+            Message::ExportJunkBackupFile => {
+                let selected: Vec<&JunkNode> =
+                    self.junk_nodes.iter().filter(|n| n.selected).collect();
+                let targets: Vec<&JunkNode> = if selected.is_empty() {
+                    self.junk_nodes.iter().collect()
+                } else {
+                    selected
+                };
+                let reg_text = export_junk_reg_backup(&targets);
+                if reg_text.is_empty() {
+                    self.status_note = "No registry junk entries to export.".to_string();
+                } else if let Some(path) = win32::pick_save_file(
+                    "Export Registry Backup (.reg)",
+                    "reg",
+                    "bcu_junk_backup.reg",
+                    &[("Windows Registry File (*.reg)", "*.reg")],
+                ) {
+                    match std::fs::write(&path, reg_text) {
+                        Ok(()) => {
+                            self.status_note =
+                                format!("Exported .reg backup to {}", path.display());
+                        }
+                        Err(e) => self.status_note = format!("Backup export failed: {e}"),
+                    }
+                }
+            }
+            Message::CleanSelectedJunk => {
+                let refs: Vec<&JunkNode> =
+                    self.junk_nodes.iter().filter(|n| n.selected).collect();
+                if refs.is_empty() {
+                    self.status_note = "No junk items selected for removal.".to_string();
+                    return;
+                }
+                let bdir = Self::backup_dir();
+                let report = delete_junk_nodes(&refs, self.junk_move_to_trash, Some(&bdir));
+                self.junk_nodes.retain(|n| !n.selected);
+                self.junk_selected_detail_idx = (!self.junk_nodes.is_empty()).then_some(0);
+                self.status_note = format!(
+                    "Cleaned {} item(s) ({} freed, {} failed){}.",
+                    report.deleted_count,
+                    format_kb(report.freed_kb),
+                    report.failed_count,
+                    report
+                        .backup_reg_path
+                        .as_ref()
+                        .map(|p| format!(" • .reg backup: {}", p.display()))
+                        .unwrap_or_default()
+                );
+                self.junk_last_report = Some(report);
+                if self.junk_nodes.is_empty() && self.dialog == ActiveDialog::JunkReview {
+                    self.dialog = ActiveDialog::None;
                 }
             }
         }
@@ -1063,6 +1408,7 @@ impl BulkUninstallerApp {
         self.progress_snapshot = ctrl.snapshot();
         self.progress_control = Some(Arc::clone(&ctrl));
         self.last_run_was_simulated = settings.simulate;
+        self.last_uninstalled_apps = queue.iter().map(|e| e.app.clone()).collect();
         self.dialog = ActiveDialog::UninstallProgress;
 
         let ctrl_bg = Arc::clone(&ctrl);
@@ -1074,6 +1420,61 @@ impl BulkUninstallerApp {
             Duration::from_millis(180),
             Message::PollUninstallProgress,
         ));
+    }
+
+    pub fn backup_dir() -> PathBuf {
+        std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Documents")
+            .join("BCUninstaller_Backups")
+    }
+
+    pub fn trigger_startup_scan(&mut self, context: &windows_reactor::ComponentContext<Self>) {
+        if self.startups_scanning {
+            return;
+        }
+        self.startups_scanning = true;
+        self.status_note = "Scanning startup entries, scheduled tasks & services...".to_string();
+        let mut apps_clone = self.apps.clone();
+        context.spawn_background(move |_cancel| {
+            let mut items = discover_all_startups();
+            assign_startup_entries(&mut apps_clone, &mut items);
+            let flags: Vec<(String, bool)> =
+                apps_clone.into_iter().map(|a| (a.id, a.has_startups)).collect();
+            Message::StartupScanCompleted(items, flags)
+        });
+    }
+
+    pub fn trigger_junk_scan_for(
+        &mut self,
+        targets: Vec<AppEntry>,
+        open_modal: bool,
+        title: String,
+        context: &windows_reactor::ComponentContext<Self>,
+    ) {
+        if self.junk_scanning {
+            return;
+        }
+        self.junk_scanning = true;
+        self.status_note = format!("Scanning leftovers for {}...", title);
+        let all_apps = self.apps.clone();
+        let startups_loaded = self.startups_loaded;
+        let startups = self.startups.clone();
+        context.spawn_background(move |_cancel| {
+            let effective_startups = if !startups_loaded && startups.is_empty() {
+                discover_fast_startups()
+            } else {
+                startups
+            };
+            let refs: Vec<&AppEntry> = targets.iter().collect();
+            let nodes = JunkManager::scan_for_apps(&refs, &all_apps, &effective_startups);
+            Message::JunkScanCompleted {
+                nodes,
+                open_modal,
+                title,
+            }
+        });
     }
 
     fn execute_action(
@@ -1190,8 +1591,18 @@ impl BulkUninstallerApp {
             "bcul_include" => {
                 self.handle_message(Message::AddSelectedToBcul { exclude: false }, context);
             }
-            "tool_startup" => self.section = NavSection::Startup,
-            "tool_leftovers" => self.section = NavSection::Leftovers,
+            "tool_startup" => {
+                self.section = NavSection::Startup;
+                if !self.startups_loaded && !self.startups_scanning {
+                    self.trigger_startup_scan(context);
+                }
+            }
+            "tool_leftovers" => {
+                self.section = NavSection::Leftovers;
+                if !self.junk_scanning && self.junk_nodes.is_empty() {
+                    self.handle_message(Message::ScanOrphanLeftovers, context);
+                }
+            }
             "tool_settings" => self.section = NavSection::Settings,
             "tool_appwiz" => win32::open_url_or_path("appwiz.cpl"),
             "tool_cleanmgr" => win32::open_url_or_path("cleanmgr.exe"),
@@ -1214,13 +1625,30 @@ impl BulkUninstallerApp {
                     .collect();
                 self.open_wizard_for_apps(apps, true, false);
             }
-            "force_uninstall" | "manual" => {
+            "force_uninstall" => {
                 let apps: Vec<AppEntry> = self
                     .effective_selected_apps(target_id.as_deref())
                     .into_iter()
                     .cloned()
                     .collect();
-                self.open_wizard_for_apps(apps, false, action == "force_uninstall");
+                self.open_wizard_for_apps(apps, false, true);
+            }
+            "manual" => {
+                let apps: Vec<AppEntry> = self
+                    .effective_selected_apps(target_id.as_deref())
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                if apps.is_empty() {
+                    self.status_note = "Select at least one application for manual junk scan.".to_string();
+                } else {
+                    let title = if apps.len() == 1 {
+                        format!("Manual Leftover Scan — {}", apps[0].display_name)
+                    } else {
+                        format!("Manual Leftover Scan — {} apps", apps.len())
+                    };
+                    self.trigger_junk_scan_for(apps, true, title, context);
+                }
             }
             "modify" => {
                 if let Some(app) = self.effective_selected_apps(target_id.as_deref()).first() {

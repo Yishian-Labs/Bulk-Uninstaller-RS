@@ -267,6 +267,10 @@ pub fn discover_installed_apps(cfg: &DiscoveryConfig) -> Vec<AppEntry> {
     // Final parallel metadata enrichment (PE arch, FileVersionInfo, Quiet args, Size, Icons, Certs)
     enrich_final(&mut registry_entries, cfg);
 
+    // Link fast startup entries (Run/RunOnce/Folders/BHO/Services) so `Startup` column shows Yes/No
+    let mut startups = crate::startup::discover_fast_startups();
+    crate::startup::assign_startup_entries(&mut registry_entries, &mut startups);
+
     registry_entries.sort_by(|a, b| {
         a.display_name
             .to_ascii_lowercase()
