@@ -2,7 +2,7 @@
 
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
-    discover_installed_apps_with_startups, export_batch_script, export_store_ps1,
+    discover_installed_apps_progressive, export_batch_script, export_store_ps1,
     format_clipboard_template, format_kb, sort_app_indices, win32, AppEntry, AppField,
     BasicFilterState, ComparisonMethod, ConfidenceLevel, DiscoveryConfig, Filter, FilterCondition,
     FilterPreset, RowCategoryColor, SortColumn, TreemapRect, UninstallList, UninstallerType,
@@ -26,10 +26,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows_reactor::{
-    Color, ColorScheme, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
+    Color, ComponentTimer, ElementObservation, ElementRef, EncodedImage, ScrollView,
     ScrollViewMetrics, WindowSize,
 };
 
@@ -145,9 +145,9 @@ pub struct WizardState {
 pub enum Message {
     Navigate(NavSection),
     StartScan,
+    PollScanProgress,
     ScanCompleted(Vec<AppEntry>, Vec<StartupEntryItem>),
     WindowResized(WindowSize),
-    ColorSchemeChanged(ColorScheme),
 
     // Selection & sorting
     SelectApp { id: String, toggle: bool },
@@ -308,8 +308,6 @@ pub struct BulkUninstallerApp {
     pub treemap_log_scale: bool,
     pub use_checkboxes: bool,
     pub colorblind: bool,
-    pub use_mica: bool,
-    pub color_scheme: ColorScheme,
     pub highlight_special: bool,
     pub test_certificates: bool,
     pub test_invalid: bool,
@@ -365,6 +363,8 @@ pub struct BulkUninstallerApp {
     pub pending_h_scroll_x: Option<f64>,
     pub last_h_wheel_at: Option<Instant>,
     pub treemap_cache: RefCell<Option<TreemapCache>>,
+    pub scan_progress_slot: Option<Arc<Mutex<Option<(Vec<AppEntry>, Vec<StartupEntryItem>)>>>>,
+    pub scan_poll_timer: Option<ComponentTimer>,
 }
 
 impl BulkUninstallerApp {
@@ -407,8 +407,6 @@ impl BulkUninstallerApp {
             treemap_log_scale: true,
             use_checkboxes: false,
             colorblind: false,
-            use_mica: false,
-            color_scheme: ColorScheme::Dark,
             highlight_special: true,
             test_certificates: true,
             test_invalid: true,
@@ -460,6 +458,8 @@ impl BulkUninstallerApp {
             pending_h_scroll_x: None,
             last_h_wheel_at: None,
             treemap_cache: RefCell::new(None),
+            scan_progress_slot: None,
+            scan_poll_timer: None,
         }
     }
 
@@ -529,13 +529,66 @@ impl BulkUninstallerApp {
         }
     }
 
-    pub fn trigger_scan(&self, context: &windows_reactor::ComponentContext<Self>) {
+    pub fn trigger_scan(&mut self, context: &windows_reactor::ComponentContext<Self>) {
         let cfg = self.build_discovery_config();
+        let slot: Arc<Mutex<Option<(Vec<AppEntry>, Vec<StartupEntryItem>)>>> =
+            Arc::new(Mutex::new(None));
+        let slot_bg = Arc::clone(&slot);
+        self.scan_progress_slot = Some(slot);
+        self.scan_poll_timer = Some(context.set_timeout(
+            Duration::from_millis(120),
+            Message::PollScanProgress,
+        ));
         context.spawn_background(move |_cancel| {
             Self::set_bg_thread_below_normal();
-            let (apps, startups) = discover_installed_apps_with_startups(&cfg);
+            let (apps, startups) = discover_installed_apps_progressive(&cfg, |s1_apps, s1_st| {
+                if let Ok(mut guard) = slot_bg.lock() {
+                    *guard = Some((s1_apps, s1_st));
+                }
+            });
             Message::ScanCompleted(apps, startups)
         });
+    }
+
+    fn apply_scan_batch(
+        &mut self,
+        apps: Vec<AppEntry>,
+        fast_startups: Vec<StartupEntryItem>,
+        is_final: bool,
+    ) {
+        let total = apps.len();
+        self.apps = apps;
+        self.rebuild_icon_cache();
+        if is_final {
+            self.is_scanning = false;
+        }
+        self.recompute_filtered();
+        if !self.startups_scanning {
+            let prev_tasks: Vec<StartupEntryItem> = if self.scheduled_tasks_loaded {
+                self.startups
+                    .iter()
+                    .filter(|s| s.kind == StartupKind::ScheduledTask)
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            self.startups = fast_startups;
+            self.startups.extend(prev_tasks);
+            self.startups_loaded = true;
+            self.recompute_startup_snapshots();
+        }
+        self.status_note = if is_final {
+            format!(
+                "Loaded {total} applications ({} shown)",
+                self.filtered_indices.len()
+            )
+        } else {
+            format!(
+                "Loaded {total} applications ({} shown) — enriching icons & certificates...",
+                self.filtered_indices.len()
+            )
+        };
     }
 
     pub fn rebuild_icon_cache(&mut self) {
@@ -695,32 +748,28 @@ impl BulkUninstallerApp {
                 self.status_note = "Refreshing application inventory...".to_string();
                 self.trigger_scan(context);
             }
-            Message::ScanCompleted(apps, fast_startups) => {
-                let total = apps.len();
-                self.apps = apps;
-                self.rebuild_icon_cache();
-                self.is_scanning = false;
-                self.recompute_filtered();
-                if !self.startups_scanning {
-                    // Keep any already-fetched scheduled tasks if a manual Startup scan ran earlier
-                    let prev_tasks: Vec<StartupEntryItem> = if self.scheduled_tasks_loaded {
-                        self.startups
-                            .iter()
-                            .filter(|s| s.kind == StartupKind::ScheduledTask)
-                            .cloned()
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    self.startups = fast_startups;
-                    self.startups.extend(prev_tasks);
-                    self.startups_loaded = true;
-                    self.recompute_startup_snapshots();
+            Message::PollScanProgress => {
+                if !self.is_scanning {
+                    self.scan_poll_timer = None;
+                    self.scan_progress_slot = None;
+                    return;
                 }
-                self.status_note = format!(
-                    "Loaded {total} applications ({} shown)",
-                    self.filtered_indices.len()
-                );
+                let batch = self
+                    .scan_progress_slot
+                    .as_ref()
+                    .and_then(|s| s.lock().ok().and_then(|mut g| g.take()));
+                if let Some((apps, startups)) = batch {
+                    self.apply_scan_batch(apps, startups, false);
+                }
+                self.scan_poll_timer = Some(context.set_timeout(
+                    Duration::from_millis(120),
+                    Message::PollScanProgress,
+                ));
+            }
+            Message::ScanCompleted(apps, fast_startups) => {
+                self.scan_poll_timer = None;
+                self.scan_progress_slot = None;
+                self.apply_scan_batch(apps, fast_startups, true);
             }
             Message::WindowResized(size) => {
                 if (size.width - self.window_size.width).abs() >= 1.0
@@ -729,7 +778,6 @@ impl BulkUninstallerApp {
                     self.window_size = size;
                 }
             }
-            Message::ColorSchemeChanged(cs) => self.color_scheme = cs,
             Message::SelectApp { id, toggle } => {
                 self.apply_app_selection(&id, toggle);
             }
@@ -1830,7 +1878,6 @@ impl BulkUninstallerApp {
                 self.colorblind = !self.colorblind;
                 self.list_revision = self.list_revision.wrapping_add(1);
             }
-            "toggle_mica" => self.use_mica = !self.use_mica,
             "preset_default" => self.handle_message(Message::ApplyPreset(FilterPreset::Default), context),
             "preset_basic" => self.handle_message(Message::ApplyPreset(FilterPreset::OnlyBasic), context),
             "preset_sys" => self.handle_message(Message::ApplyPreset(FilterPreset::OnlySystemComponents), context),

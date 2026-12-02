@@ -26,7 +26,7 @@ impl Component for BulkUninstallerApp {
 
     fn create(_input: &(), context: &ComponentContext<Self>) -> Self {
         wheel_hook::install_ctrl_wheel_hook(context.sender());
-        let app = Self::new(true);
+        let mut app = Self::new(true);
         app.trigger_scan(context);
         app
     }
@@ -220,8 +220,8 @@ impl BulkUninstallerApp {
 
 fn main() {
     let worker_threads = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 6))
-        .unwrap_or(4);
+        .map(|n| n.get().saturating_sub(2).clamp(4, 12))
+        .unwrap_or(6);
     let _ = rayon::ThreadPoolBuilder::new()
         .num_threads(worker_threads)
         .start_handler(|_| unsafe {

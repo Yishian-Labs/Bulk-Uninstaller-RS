@@ -1122,7 +1122,7 @@ pub fn fast_dir_size_kb(root: &Path) -> u64 {
 
     while let Some(dir) = stack.pop() {
         visited_guard += 1;
-        if visited_guard > 25_000 {
+        if visited_guard > 2_500 {
             break;
         }
         let pattern = dir.join("*");

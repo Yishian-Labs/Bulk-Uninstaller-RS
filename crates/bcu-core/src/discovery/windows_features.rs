@@ -6,41 +6,115 @@ use crate::model::{
 };
 use std::os::windows::process::CommandExt;
 use std::process::Command;
+use windows::core::{BSTR, HSTRING};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize, CLSCTX_INPROC_SERVER,
+    COINIT_MULTITHREADED, EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use windows::Win32::System::Rpc::{RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE};
+use windows::Win32::System::Variant::{VariantClear, VARIANT, VT_BSTR};
+use windows::Win32::System::Wmi::{
+    IWbemClassObject, IWbemLocator, WbemLocator, WBEM_FLAG_FORWARD_ONLY,
+    WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE,
+};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000 | 0x0000_4000;
 
-fn query_wmi_features() -> Vec<(String, String, Option<String>)> {
-    let ps = "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-CimInstance Win32_OptionalFeature -Filter 'InstallState=1' | ForEach-Object { $c=if($_.Caption){$_.Caption}else{$_.Name}; $d=($_.Description -replace '[\\r\\n]+',' '); Write-Output \"$($_.Name)|$c|$d\" }";
-    let Ok(output) = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return Vec::new();
+fn wbem_prop_str(obj: &IWbemClassObject, prop: &str) -> Option<String> {
+    let mut val = VARIANT::default();
+    let prop_w = HSTRING::from(prop);
+    if unsafe { obj.Get(&prop_w, 0, &mut val, None, None) }.is_err() {
+        return None;
+    }
+    let out = unsafe {
+        let raw = &val.Anonymous.Anonymous;
+        if raw.vt == VT_BSTR {
+            let s = raw.Anonymous.bstrVal.to_string();
+            let t = s.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        } else {
+            None
+        }
     };
-    if !output.status.success() {
-        return Vec::new();
+    unsafe {
+        let _ = VariantClear(&mut val);
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut rows = Vec::new();
-    for line in stdout.lines() {
-        let mut parts = line.splitn(3, '|');
-        let Some(name) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
+    out
+}
+
+fn query_wmi_features() -> Vec<(String, String, Option<String>)> {
+    let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let should_uninit = com_hr.is_ok();
+
+    let result = (|| -> windows::core::Result<Vec<(String, String, Option<String>)>> {
+        let locator: IWbemLocator =
+            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER)? };
+        let services = unsafe {
+            locator.ConnectServer(
+                &BSTR::from(r"ROOT\CIMV2"),
+                &BSTR::new(),
+                &BSTR::new(),
+                &BSTR::new(),
+                0,
+                &BSTR::new(),
+                None,
+            )?
         };
-        let caption = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(name);
-        let desc = parts
-            .next()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        rows.push((name.to_string(), caption.to_string(), desc));
+        unsafe {
+            let _ = CoSetProxyBlanket(
+                &services,
+                RPC_C_AUTHN_WINNT,
+                RPC_C_AUTHZ_NONE,
+                None,
+                RPC_C_AUTHN_LEVEL_CALL,
+                RPC_C_IMP_LEVEL_IMPERSONATE,
+                None,
+                EOAC_NONE,
+            );
+        }
+        let enumerator = unsafe {
+            services.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(
+                    "SELECT Name, Caption, Description FROM Win32_OptionalFeature WHERE InstallState = 1",
+                ),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None,
+            )?
+        };
+
+        let mut rows = Vec::new();
+        loop {
+            let mut objs: [Option<IWbemClassObject>; 16] = Default::default();
+            let mut returned = 0u32;
+            let _ = unsafe { enumerator.Next(WBEM_INFINITE, &mut objs, &mut returned) };
+            if returned == 0 {
+                break;
+            }
+            for item in objs.into_iter().take(returned as usize).flatten() {
+                let Some(name) = wbem_prop_str(&item, "Name") else {
+                    continue;
+                };
+                let caption = wbem_prop_str(&item, "Caption").unwrap_or_else(|| name.clone());
+                let desc = wbem_prop_str(&item, "Description")
+                    .map(|d| d.replace(['\r', '\n'], " "));
+                rows.push((name, caption, desc));
+            }
+        }
+        Ok(rows)
+    })();
+
+    if should_uninit {
+        unsafe {
+            CoUninitialize();
+        }
     }
-    rows
+
+    result.unwrap_or_default()
 }
 
 fn query_dism_fallback() -> Vec<(String, String, Option<String>)> {

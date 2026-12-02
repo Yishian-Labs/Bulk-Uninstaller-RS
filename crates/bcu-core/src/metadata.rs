@@ -524,24 +524,30 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
         }
 
         // 4. ExecutableAttributeExtractor (FileVersionInfo)
-        if let Some(primary) = entry.sorted_executables.first() {
-            if let Some(vi) = get_file_version_info(primary) {
-                if entry.publisher.trim().is_empty() {
-                    if let Some(c) = vi.company_name {
-                        entry.publisher = c;
+        let needs_vi = entry.publisher.trim().is_empty()
+            || entry.display_version.trim().is_empty()
+            || entry.comment.is_none()
+            || (entry.raw_display_name.is_none() && entry.display_name.trim().is_empty());
+        if needs_vi {
+            if let Some(primary) = entry.sorted_executables.first() {
+                if let Some(vi) = get_file_version_info(primary) {
+                    if entry.publisher.trim().is_empty() {
+                        if let Some(c) = vi.company_name {
+                            entry.publisher = c;
+                        }
                     }
-                }
-                if entry.display_version.trim().is_empty() {
-                    if let Some(v) = vi.product_version.or(vi.file_version) {
-                        entry.display_version = v;
+                    if entry.display_version.trim().is_empty() {
+                        if let Some(v) = vi.product_version.or(vi.file_version) {
+                            entry.display_version = v;
+                        }
                     }
-                }
-                if entry.comment.is_none() {
-                    entry.comment = vi.comments;
-                }
-                if entry.raw_display_name.is_none() && entry.display_name.trim().is_empty() {
-                    if let Some(name) = vi.product_name.or(vi.file_description) {
-                        entry.display_name = name;
+                    if entry.comment.is_none() {
+                        entry.comment = vi.comments;
+                    }
+                    if entry.raw_display_name.is_none() && entry.display_name.trim().is_empty() {
+                        if let Some(name) = vi.product_name.or(vi.file_description) {
+                            entry.display_name = name;
+                        }
                     }
                 }
             }

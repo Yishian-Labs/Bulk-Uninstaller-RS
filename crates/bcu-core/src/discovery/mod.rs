@@ -181,6 +181,16 @@ pub fn discover_installed_apps(cfg: &DiscoveryConfig) -> Vec<AppEntry> {
 pub fn discover_installed_apps_with_startups(
     cfg: &DiscoveryConfig,
 ) -> (Vec<AppEntry>, Vec<crate::startup::StartupEntryItem>) {
+    discover_installed_apps_progressive(cfg, |_, _| {})
+}
+
+/// Two-stage discovery:
+/// - Stage 1 emits fast registry/MSI/Store/Steam/Features/Startups results (~300-500ms),
+/// - Stage 2 scans portable folders + runs full icon/size/Authenticode enrichment.
+pub fn discover_installed_apps_progressive(
+    cfg: &DiscoveryConfig,
+    mut on_stage1: impl FnMut(Vec<AppEntry>, Vec<crate::startup::StartupEntryItem>),
+) -> (Vec<AppEntry>, Vec<crate::startup::StartupEntryItem>) {
     let mut registry_entries = Vec::new();
     let mut msi_products = HashSet::new();
     let (mut b0, mut b1, mut b2, mut b3, mut b4, mut b5, mut b6, mut b7, mut b8) = (
@@ -266,6 +276,16 @@ pub fn discover_installed_apps_with_startups(
         }
     }
 
+    // Link fast startup entries now so Stage 1 emits ready-to-render apps + startups!
+    let mut startups = crate::startup::discover_fast_startups();
+    crate::startup::assign_startup_entries(&mut registry_entries, &mut startups);
+    registry_entries.sort_by(|a, b| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+    });
+    on_stage1(registry_entries.clone(), startups.clone());
+
     // Portable directory scan using full known-location skip list
     let portable = directory::discover_portable_apps(&registry_entries, cfg);
     if !portable.is_empty() {
@@ -275,8 +295,7 @@ pub fn discover_installed_apps_with_startups(
     // Final parallel metadata enrichment (PE arch, FileVersionInfo, Quiet args, Size, Icons, Certs)
     enrich_final(&mut registry_entries, cfg);
 
-    // Link fast startup entries (Run/RunOnce/Folders/BHO/Services) so `Startup` column shows Yes/No
-    let mut startups = crate::startup::discover_fast_startups();
+    // Refresh startup links if portable scan added new apps
     crate::startup::assign_startup_entries(&mut registry_entries, &mut startups);
 
     registry_entries.sort_by(|a, b| {
