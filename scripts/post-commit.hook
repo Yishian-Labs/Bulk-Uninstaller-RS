@@ -1,0 +1,46 @@
+#!/bin/sh
+if [ "${BCU_NO_BUMP:-0}" = "1" ]; then
+  exit 0
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"
+SUBJECT="$(git log -1 --pretty=%s 2>/dev/null)"
+
+BUMP_TYPE=""
+case "$SUBJECT" in
+  feat:*|feat\(*) BUMP_TYPE="feat" ;;
+  fix:*|fix\(*|perf:*|perf\(*|refactor:*|refactor\(*|ui:*|ui\(*|chore:*|chore\(*|polish:*|polish\(*|style:*|style\(*) BUMP_TYPE="fix" ;;
+  *) exit 0 ;;
+esac
+
+CHANGED="$(git diff-tree --no-commit-id --name-only -r HEAD)"
+
+# Skip if Cargo.toml already changed in this commit (e.g. manual version bump or chore(release))
+if printf '%s\n' "$CHANGED" | grep -qx "Cargo.toml"; then
+  exit 0
+fi
+
+# Bump only when crate code or packaging files changed
+if ! printf '%s\n' "$CHANGED" | grep -qE '^(crates/|packaging/)'; then
+  exit 0
+fi
+
+BUMP_SCRIPT="$REPO_ROOT/scripts/bump-version.ps1"
+if [ ! -f "$BUMP_SCRIPT" ]; then
+  exit 0
+fi
+
+WIN_SCRIPT="$(cygpath -w "$BUMP_SCRIPT" 2>/dev/null || printf '%s' "$BUMP_SCRIPT")"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$WIN_SCRIPT" -Type "$BUMP_TYPE" >/dev/null || exit 0
+
+NEEDS_AMEND=0
+for vf in Cargo.toml packaging/bulk-uninstaller.iss Cargo.lock; do
+  if git -C "$REPO_ROOT" status --porcelain "$vf" | grep -q .; then
+    git -C "$REPO_ROOT" add "$vf"
+    NEEDS_AMEND=1
+  fi
+done
+
+if [ "$NEEDS_AMEND" = "1" ]; then
+  BCU_NO_BUMP=1 git -C "$REPO_ROOT" commit --amend --no-edit --no-verify >/dev/null
+fi
