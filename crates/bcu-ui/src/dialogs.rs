@@ -447,7 +447,7 @@ pub fn attach_active_dialog(
                 .content(
                     StackPanel::new().spacing(8.0).min_width(420.0).children((
                         TextBlock::new()
-                            .text("Bulk-Uninstaller-RS v0.1.0")
+                            .text(concat!("Bulk-Uninstaller-RS v", env!("CARGO_PKG_VERSION")))
                             .font_size(18.0)
                             .font_weight(FontWeight::SEMI_BOLD),
                         TextBlock::new()
