@@ -1,0 +1,151 @@
+name: Build Multi-Arch Releases (Windows)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (defaults to Cargo.toml)'
+        required: false
+        default: ''
+  push:
+    branches:
+      - 'main'
+    tags:
+      - 'v*'
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain & targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc,aarch64-pc-windows-msvc
+
+      - name: Ensure Inno Setup 6
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "C:\Program Files (x86)\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          "C:\Program Files (x86)\Inno Setup 6" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Determine Version
+        id: ver
+        shell: pwsh
+        run: |
+          $rootToml = Get-Content "Cargo.toml" -Raw
+          $ver = ([regex]::Match($rootToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          if ("${{ github.ref }}" -like "refs/tags/v*") {
+            $ver = ("${{ github.ref_name }}" -replace '^v', '' -split '-')[0]
+          } elseif ("${{ github.event.inputs.version }}".Trim()) {
+            $ver = ("${{ github.event.inputs.version }}".Trim() -replace '^v', '' -split '-')[0]
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Run Workspace Tests
+        shell: pwsh
+        run: cargo test --workspace
+
+      - name: Build x64, x86, ARM64 Installers (Inno Setup) and Portable ZIPs
+        shell: pwsh
+        run: |
+          $Root = (Get-Location).Path
+          $OutDir = Join-Path $Root "target\packages"
+          New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+
+          $IssPath = Join-Path $Root "packaging\bulk-uninstaller.iss"
+          $Iscc = (Get-Command ISCC.exe).Source
+          $Ver = "${{ steps.ver.outputs.version }}"
+
+          $Targets = @(
+            @{ Arch = "x64";   Triple = "x86_64-pc-windows-msvc" },
+            @{ Arch = "x86";   Triple = "i686-pc-windows-msvc" },
+            @{ Arch = "arm64"; Triple = "aarch64-pc-windows-msvc" }
+          )
+
+          $Payloads = @{}
+
+          foreach ($t in $Targets) {
+            cargo build --release --target $t.Triple --workspace
+            if ($LASTEXITCODE -ne 0) { throw "Failed release build ($($t.Triple))" }
+
+            $RelDir = Join-Path $Root "target\$($t.Triple)\release"
+            $UiExe   = Join-Path $RelDir "bcu-ui.exe"
+            $AutoExe = Join-Path $RelDir "bcu-automatizer.exe"
+            $CliExe  = Join-Path $RelDir "bcu-cli.exe"
+
+            $Payloads[$t.Arch] = @{
+              Ui   = $UiExe
+              Auto = $AutoExe
+              Cli  = $CliExe
+            }
+
+            # 1. Portable ZIP with portable.txt marker
+            $stage = Join-Path $env:TEMP ("bcu_port_" + [guid]::NewGuid().ToString("N"))
+            New-Item -ItemType Directory -Path $stage -Force | Out-Null
+            try {
+              Copy-Item -LiteralPath $UiExe   -Destination (Join-Path $stage "bcu-ui.exe") -Force
+              Copy-Item -LiteralPath $AutoExe -Destination (Join-Path $stage "bcu-automatizer.exe") -Force
+              Copy-Item -LiteralPath $CliExe  -Destination (Join-Path $stage "bcu-cli.exe") -Force
+              [System.IO.File]::WriteAllText((Join-Path $stage "portable.txt"), "portable=1`n", [System.Text.UTF8Encoding]::new($false))
+              Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $OutDir "bulk-uninstaller-rs-$Ver-windows-$($t.Arch)-portable.zip") -CompressionLevel Optimal -Force
+            } finally {
+              Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+            }
+
+            # 2. Per-arch Inno Setup Installer
+            & $Iscc "/Q" `
+              "/DAppVersion=$Ver" `
+              "/DArch=$($t.Arch)" `
+              "/DUniversalMode=0" `
+              "/DPayloadUiExe=$UiExe" `
+              "/DPayloadAutoExe=$AutoExe" `
+              "/DPayloadCliExe=$CliExe" `
+              "/DOutputDir=$OutDir" `
+              "/DOutputBaseFilename=bulk-uninstaller-rs-$Ver-windows-$($t.Arch)-setup" `
+              $IssPath
+            if ($LASTEXITCODE -ne 0) { throw "Failed ISCC for $($t.Arch)" }
+          }
+
+          # 3. Universal Setup (x64 / x86 / ARM64)
+          & $Iscc "/Q" `
+            "/DAppVersion=$Ver" `
+            "/DUniversalMode=1" `
+            "/DPayloadUiExeX64=$($Payloads['x64'].Ui)" `
+            "/DPayloadAutoExeX64=$($Payloads['x64'].Auto)" `
+            "/DPayloadCliExeX64=$($Payloads['x64'].Cli)" `
+            "/DPayloadUiExeX86=$($Payloads['x86'].Ui)" `
+            "/DPayloadAutoExeX86=$($Payloads['x86'].Auto)" `
+            "/DPayloadCliExeX86=$($Payloads['x86'].Cli)" `
+            "/DPayloadUiExeArm64=$($Payloads['arm64'].Ui)" `
+            "/DPayloadAutoExeArm64=$($Payloads['arm64'].Auto)" `
+            "/DPayloadCliExeArm64=$($Payloads['arm64'].Cli)" `
+            "/DOutputDir=$OutDir" `
+            "/DOutputBaseFilename=bulk-uninstaller-rs-$Ver-windows-setup" `
+            $IssPath
+          if ($LASTEXITCODE -ne 0) { throw "Failed Universal ISCC" }
+
+          $sums = Get-ChildItem -Path $OutDir -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path $OutDir "SHA256SUMS.txt"), $sums, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Upload Build Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: bulk-uninstaller-rs-${{ steps.ver.outputs.version }}
+          path: target/packages/*
+
+      - name: Create GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: target/packages/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
