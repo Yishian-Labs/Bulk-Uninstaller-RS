@@ -8,6 +8,8 @@ on:
         required: false
         default: ''
   push:
+    branches:
+      - 'main'
     tags:
       - 'v*'
 
@@ -39,13 +41,18 @@ jobs:
         shell: pwsh
         run: |
           $rootToml = Get-Content "Cargo.toml" -Raw
-          $ver = ([regex]::Match($rootToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value
+          $rawVer = ([regex]::Match($rootToml, '(?m)^version\s*=\s*"([^"]+)"')).Groups[1].Value.Trim()
           if ("${{ github.ref }}" -like "refs/tags/v*") {
-            $ver = ("${{ github.ref_name }}" -replace '^v', '' -split '-')[0]
+            $rawVer = ("${{ github.ref_name }}" -replace '^v', '').Trim()
           } elseif ("${{ github.event.inputs.version }}".Trim()) {
-            $ver = ("${{ github.event.inputs.version }}".Trim() -replace '^v', '' -split '-')[0]
+            $rawVer = ("${{ github.event.inputs.version }}".Trim() -replace '^v', '').Trim()
           }
-          echo "version=$ver" >> $env:GITHUB_OUTPUT
+          if (-not $rawVer) {
+            throw "No version defined in Cargo.toml, tag, or workflow_dispatch input."
+          }
+          $numericVer = ($rawVer -split '-')[0]
+          echo "version=$rawVer" >> $env:GITHUB_OUTPUT
+          echo "numeric_version=$numericVer" >> $env:GITHUB_OUTPUT
 
       - name: Run Workspace Tests
         shell: pwsh
@@ -61,6 +68,7 @@ jobs:
           $IssPath = Join-Path $Root "packaging\bulk-uninstaller.iss"
           $Iscc = (Get-Command ISCC.exe).Source
           $Ver = "${{ steps.ver.outputs.version }}"
+          $NumVer = "${{ steps.ver.outputs.numeric_version }}"
 
           $Targets = @(
             @{ Arch = "x64";   Triple = "x86_64-pc-windows-msvc" },
@@ -100,7 +108,7 @@ jobs:
 
             # 2. Per-arch Inno Setup Installer
             & $Iscc "/Q" `
-              "/DAppVersion=$Ver" `
+              "/DAppVersion=$NumVer" `
               "/DArch=$($t.Arch)" `
               "/DUniversalMode=0" `
               "/DPayloadUiExe=$UiExe" `
@@ -114,7 +122,7 @@ jobs:
 
           # 3. Universal Setup (x64 / x86 / ARM64)
           & $Iscc "/Q" `
-            "/DAppVersion=$Ver" `
+            "/DAppVersion=$NumVer" `
             "/DUniversalMode=1" `
             "/DPayloadUiExeX64=$($Payloads['x64'].Ui)" `
             "/DPayloadAutoExeX64=$($Payloads['x64'].Auto)" `
@@ -143,11 +151,12 @@ jobs:
           path: target/packages/*
 
       - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.ver.outputs.version }}
+          target_commitish: ${{ github.sha }}
           name: v${{ steps.ver.outputs.version }}
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ contains(steps.ver.outputs.version, '-') }}
           generate_release_notes: true
           files: target/packages/*
         env:
