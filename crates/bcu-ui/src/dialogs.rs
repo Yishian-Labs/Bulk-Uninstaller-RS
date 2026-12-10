@@ -1835,5 +1835,32 @@ pub fn attach_active_dialog(
 
             root.content_dialog(dialog)
         }
+        ActiveDialog::ConfirmMigrationOverwrite { out_dir } => {
+            let dialog = ContentDialog::new()
+                .is_open(true)
+                .title(tr_key(lang, "mig.overwrite.title"))
+                .primary_button_text(tr_key(lang, "mig.overwrite.confirm"))
+                .close_button_text(tr_key(lang, "common.cancel"))
+                .default_button(ContentDialogButton::Primary)
+                .content(
+                    TextBlock::new()
+                        .text(tr_fmt(
+                            lang,
+                            "mig.overwrite.desc",
+                            &[&out_dir.display().to_string()],
+                        ))
+                        .max_width(440.0)
+                        .text_wrapping(TextWrapping::Wrap),
+                )
+                .on_closed(context.callback(|res: ContentDialogResult| {
+                    if res == ContentDialogResult::Primary {
+                        Message::ConfirmMigrationExportOverwrite
+                    } else {
+                        Message::CloseDialog
+                    }
+                }));
+
+            root.content_dialog(dialog)
+        }
     }
 }

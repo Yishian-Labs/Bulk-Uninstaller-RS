@@ -1,4 +1,4 @@
-//! Per-thread `WH_GETMESSAGE` Win32 hook that translates `Ctrl + MouseWheel`
+//! Per-thread `WH_GETMESSAGE` Win32 hook that translates `Shift + MouseWheel` and `Ctrl + MouseWheel`
 //! over the application table into horizontal scroll events (`Message::HorizontalScrollWheel`).
 
 use crate::state::Message;
@@ -11,6 +11,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, SetWindowsHookExW, HC_ACTION, HHOOK, MSG, WH_GETMESSAGE, WM_MOUSEWHEEL, WM_NULL,
 };
 
+const MK_SHIFT_FLAG: usize = 0x0004;
 const MK_CONTROL_FLAG: usize = 0x0008;
 const PM_REMOVE_FLAG: usize = 0x0001;
 
@@ -47,7 +48,7 @@ unsafe extern "system" fn get_msg_proc(code: i32, w_param: WPARAM, l_param: LPAR
         let msg = unsafe { &mut *(l_param as *mut MSG) };
         if msg.message == WM_MOUSEWHEEL
             && TABLE_HOVERED.load(Ordering::Relaxed)
-            && (msg.wParam & MK_CONTROL_FLAG) != 0
+            && (msg.wParam & (MK_CONTROL_FLAG | MK_SHIFT_FLAG)) != 0
         {
             let delta = ((msg.wParam >> 16) as u16) as i16;
             if delta != 0 {

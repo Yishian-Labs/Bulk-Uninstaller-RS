@@ -6,9 +6,9 @@ use crate::model::{
     MachineType, UninstallerType,
 };
 use crate::win32::{
-    contains_nsis_signature, enum_reg_subkeys, extract_icon_bmp, fast_dir_size_kb,
-    format_file_creation_date, get_file_version_info, is_system_directory, read_pe_machine_type,
-    read_reg_values_map, verify_authenticode, RegHive, RegValue, RegView,
+    contains_nsis_signature, enum_reg_subkeys, expand_env_vars, extract_icon_bmp,
+    fast_dir_size_kb, format_file_creation_date, get_file_version_info, is_system_directory,
+    read_pe_machine_type, read_reg_values_map, verify_authenticode, RegHive, RegValue, RegView,
 };
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -64,7 +64,8 @@ pub fn sift4_distance(s1: &str, s2: &str, max_offset: usize) -> usize {
 
 /// Extracts the executable path from a Windows command line or `DisplayIcon` string.
 pub fn extract_command_executable(raw: &str) -> Option<(PathBuf, i32)> {
-    let trimmed = raw.trim();
+    let expanded = expand_env_vars(raw);
+    let trimmed = expanded.trim();
     if trimmed.is_empty() {
         return None;
     }
@@ -703,18 +704,27 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.eq_ignore_ascii_case("steam.exe"));
-        if cfg.test_certificates && entry.is_valid && entry.certificate == CertificateStatus::Unknown
+        if cfg.test_certificates
+            && entry.is_valid
+            && (entry.certificate == CertificateStatus::Unknown
+                || (entry.uninstaller_kind == UninstallerType::StoreApp
+                    && entry.certificate_info.is_none()))
         {
+            let preserve_unverified = entry.certificate == CertificateStatus::Unverified;
             let mut found: Option<CertificateInfo> = None;
             let mut batch_updates: Vec<(PathBuf, Option<CertificateInfo>)> = Vec::new();
             let fallback_uninst = (!is_steam_launcher)
                 .then_some(entry.uninstaller_full_filename.as_ref())
+                .flatten();
+            let p7x_cand = (entry.uninstaller_kind == UninstallerType::StoreApp)
+                .then(|| entry.install_location.as_ref().map(|d| d.join("AppxSignature.p7x")))
                 .flatten();
             for cand in entry
                 .sorted_executables
                 .iter()
                 .take(2)
                 .chain(fallback_uninst.into_iter())
+                .chain(p7x_cand.iter())
             {
                 if !cand.is_file() {
                     continue;
@@ -743,16 +753,23 @@ pub fn enrich_final(entries: &mut [AppEntry], cfg: &DiscoveryConfig) {
                 }
             }
             match found {
-                Some(info) => {
-                    entry.certificate = if info.verified {
-                        CertificateStatus::Verified
-                    } else {
-                        CertificateStatus::Unverified
-                    };
+                Some(mut info) => {
+                    if preserve_unverified {
+                        info.verified = false;
+                        entry.certificate = CertificateStatus::Unverified;
+                    } else if entry.certificate == CertificateStatus::Unknown {
+                        entry.certificate = if info.verified {
+                            CertificateStatus::Verified
+                        } else {
+                            CertificateStatus::Unverified
+                        };
+                    }
                     entry.certificate_info = Some(info);
                 }
                 None => {
-                    entry.certificate = CertificateStatus::NotFound;
+                    if entry.certificate == CertificateStatus::Unknown {
+                        entry.certificate = CertificateStatus::NotFound;
+                    }
                 }
             }
         }
@@ -791,6 +808,20 @@ mod tests {
         let (p2, i2) = extract_command_executable(r"C:\Tools\tool.ico,-3").unwrap();
         assert_eq!(p2, PathBuf::from(r"C:\Tools\tool.ico"));
         assert_eq!(i2, -3);
+
+        let (p3, i3) = extract_command_executable(
+            r"C:\Program Files\Microsoft OneDrive\26.213.1101.0009\OneDriveSetup.exe,-101",
+        )
+        .unwrap();
+        assert_eq!(
+            p3,
+            PathBuf::from(r"C:\Program Files\Microsoft OneDrive\26.213.1101.0009\OneDriveSetup.exe")
+        );
+        assert_eq!(i3, -101);
+
+        let (p4, i4) = extract_command_executable(r"%WINDIR%\notepad.exe,0").unwrap();
+        assert!(!p4.to_string_lossy().contains("%WINDIR%"));
+        assert_eq!(i4, 0);
     }
 
     #[test]

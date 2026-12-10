@@ -20,10 +20,38 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows_reactor::*;
 use windows_sys::Win32::Foundation::RECT;
+use windows_sys::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, LOGPIXELSX};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     FLASHWINFO, FLASHW_ALL, FLASHW_TIMERNOFG, FlashWindowEx, GetForegroundWindow,
     GetWindowThreadProcessId, SPI_GETWORKAREA, SystemParametersInfoW,
 };
+
+fn center_window_position(width_dip: f64, height_dip: f64) -> Option<ScreenPoint> {
+    let mut work = RECT::default();
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0) };
+    if ok == 0 {
+        return None;
+    }
+    let dpi = unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if hdc.is_null() {
+            96
+        } else {
+            let d = GetDeviceCaps(hdc, LOGPIXELSX as i32).max(96);
+            ReleaseDC(std::ptr::null_mut(), hdc);
+            d
+        }
+    };
+    let scale = dpi as f64 / 96.0;
+    let win_w = (width_dip * scale).round() as i32;
+    let win_h = ((height_dip + 36.0) * scale).round() as i32;
+    let work_w = work.right - work.left;
+    let work_h = work.bottom - work.top;
+    Some(ScreenPoint {
+        x: work.left + ((work_w - win_w) / 2).max(0),
+        y: work.top + ((work_h - win_h) / 2).max(0),
+    })
+}
 
 fn current_process_hwnd() -> *mut std::ffi::c_void {
     unsafe {
@@ -396,15 +424,17 @@ impl Component for SmallProgressWindow {
             | SmallPhase::AskLookForJunk
             | SmallPhase::NoJunkFound => 160.0,
         };
-        context.window_visuals(
-            WindowVisuals::new()
-                .backdrop(SystemBackdrop::Mica)
-                .theme(self.win_theme)
-                .client_size(500.0, client_h)
-                .minimizable(false)
-                .maximizable(false)
-                .always_on_top(true),
-        );
+        let mut visuals = WindowVisuals::new()
+            .backdrop(SystemBackdrop::Mica)
+            .theme(self.win_theme)
+            .client_size(500.0, client_h)
+            .minimizable(false)
+            .maximizable(false)
+            .always_on_top(true);
+        if let Some(pos) = center_window_position(500.0, client_h) {
+            visuals = visuals.initial_position(pos);
+        }
+        context.window_visuals(visuals);
 
         let prompt_layout = |heading: &str, desc: String, buttons: Vec<View>| -> View {
             Grid::new()
@@ -832,11 +862,20 @@ impl PartialEq for UninstallProgressInput {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgSortCol {
+    Id,
+    Status,
+    Quiet,
+    Name,
+}
+
 #[derive(Clone)]
 pub enum ProgMsg {
     PollProgress,
     WorkerDone(Vec<BulkUninstallEntry>),
     SelectItem(String),
+    SortBy(ProgSortCol),
     RunNow,
     SkipSelected,
     TerminateSelected,
@@ -876,6 +915,8 @@ pub struct UninstallProgressWindow {
     entries_store: Vec<BulkUninstallEntry>,
     live_settings: UninstallationSettings,
     selected_id: Option<String>,
+    sort_col: ProgSortCol,
+    sort_asc: bool,
     sleep_when_done: bool,
     sleep_countdown_secs: Option<u8>,
     sub_dialog: ProgDialog,
@@ -940,6 +981,8 @@ impl Component for UninstallProgressWindow {
             entries_store: entries.clone(),
             live_settings: plan.settings.clone(),
             selected_id,
+            sort_col: ProgSortCol::Status,
+            sort_asc: true,
             sleep_when_done: plan.app_settings.sleep_when_finished,
             sleep_countdown_secs: None,
             sub_dialog: ProgDialog::None,
@@ -1002,6 +1045,14 @@ impl Component for UninstallProgressWindow {
                 }
             }
             ProgMsg::SelectItem(id) => self.selected_id = Some(id),
+            ProgMsg::SortBy(col) => {
+                if self.sort_col == col {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort_col = col;
+                    self.sort_asc = true;
+                }
+            }
             ProgMsg::RunNow => {
                 let Some(sel_id) = self.selected_id.clone() else {
                     return;
@@ -1313,166 +1364,290 @@ impl Component for UninstallProgressWindow {
                     )),
             );
 
-        // Grouped entries by UninstallStatus (BCU order: Uninstalling, Paused, Waiting, Failed, Protected, Skipped, Completed)
-        let status_order = [
-            UninstallStatus::Uninstalling,
-            UninstallStatus::Paused,
-            UninstallStatus::Waiting,
-            UninstallStatus::Failed,
-            UninstallStatus::Protected,
-            UninstallStatus::Skipped,
-            UninstallStatus::Completed,
-        ];
+        let make_prog_sort_hdr = |label: &str, col: ProgSortCol, grid_col: i32| -> View {
+            let active = self.sort_col == col;
+            let content: View = if active {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(5.0)
+                    .children((
+                        TextBlock::new()
+                            .text(label)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .font_size(12.0)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        FontIcon::new()
+                            .glyph(if self.sort_asc { "\u{E70E}" } else { "\u{E70D}" })
+                            .font_size(10.0)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    ))
+                    .into()
+            } else {
+                TextBlock::new()
+                    .text(label)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .font_size(12.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into()
+            };
+            Button::new()
+                .grid_column(grid_col)
+                .style(ButtonStyle::Subtle)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Left)
+                .padding(Thickness::xy(4.0, 2.0))
+                .content(content)
+                .on_click(context.message(ProgMsg::SortBy(col)))
+                .into()
+        };
+
         let mut table_rows: Vec<View> = vec![
             Border::new()
-                .padding(Thickness::xy(10.0, 6.0))
+                .padding(Thickness::xy(10.0, 4.0))
                 .background(Color::argb(24, 255, 255, 255))
                 .content(
                     Grid::new()
                         .columns([
-                            GridLength::Pixel(34.0),
-                            GridLength::Pixel(110.0),
-                            GridLength::Pixel(74.0),
+                            GridLength::Pixel(46.0),
+                            GridLength::Pixel(115.0),
+                            GridLength::Pixel(92.0),
                             GridLength::STAR,
                         ])
                         .column_spacing(8.0)
                         .children((
-                            TextBlock::new()
-                                .grid_column(0)
-                                .text(tr_key(lang, "prog.col_id"))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .font_size(12.0),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(tr_key(lang, "prog.col_status"))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .font_size(12.0),
-                            TextBlock::new()
-                                .grid_column(2)
-                                .text(tr_key(lang, "prog.col_quiet"))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .font_size(12.0),
-                            TextBlock::new()
-                                .grid_column(3)
-                                .text(tr_key(lang, "prog.col_name"))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .font_size(12.0),
+                            make_prog_sort_hdr(tr_key(lang, "prog.col_id"), ProgSortCol::Id, 0),
+                            make_prog_sort_hdr(tr_key(lang, "prog.col_status"), ProgSortCol::Status, 1),
+                            make_prog_sort_hdr(tr_key(lang, "prog.col_quiet"), ProgSortCol::Quiet, 2),
+                            make_prog_sort_hdr(tr_key(lang, "prog.col_name"), ProgSortCol::Name, 3),
                         )),
                 )
                 .into(),
         ];
 
-        for st in status_order {
-            let group_items: Vec<(usize, &BulkUninstallEntryView)> = snap
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, e)| e.status == st)
-                .collect();
-            if group_items.is_empty() {
-                continue;
-            }
-            table_rows.push(
+        let push_prog_group_hdr = |rows: &mut Vec<View>, title: String| {
+            rows.push(
                 Border::new()
                     .padding(Thickness::xy(10.0, 4.0))
                     .background(Color::argb(18, 96, 165, 250))
                     .content(
                         TextBlock::new()
-                            .text(format!("{} ({})", st.label_i18n(lang), group_items.len()))
+                            .text(title)
                             .font_size(12.0)
                             .font_weight(FontWeight::SEMI_BOLD),
                     )
                     .into(),
             );
-            for (idx, item) in group_items {
-                let is_sel = self.selected_id.as_deref() == Some(item.id.as_str());
-                let badge_bg = match item.status {
-                    UninstallStatus::Completed => Color::argb(65, 34, 197, 94),
-                    UninstallStatus::Failed | UninstallStatus::Protected => {
-                        Color::argb(70, 239, 68, 68)
-                    }
-                    UninstallStatus::Skipped => Color::argb(60, 234, 179, 8),
-                    UninstallStatus::Uninstalling => Color::argb(70, 59, 130, 246),
-                    _ => Color::argb(36, 148, 163, 184),
-                };
-                let quiet_str = if item.is_quiet {
-                    tr_key(lang, "common.yes")
-                } else {
-                    tr_key(lang, "common.no")
-                };
-                let ctx_menu = self.build_row_context_menu(context.sender());
-                let mut name_col = vec![TextBlock::new()
-                    .text(&item.display_name)
-                    .font_size(13.0)
-                    .text_trimming(TextTrimming::CharacterEllipsis)
-                    .into()];
-                if let Some(err) = &item.error_message {
-                    name_col.push(
-                        TextBlock::new()
-                            .text(err)
-                            .font_size(11.0)
-                            .foreground(Color::argb(190, 210, 210, 210))
-                            .text_wrapping(TextWrapping::Wrap)
-                            .into(),
-                    );
-                }
+        };
 
-                table_rows.push(
-                    Border::new()
-                        .padding(Thickness::xy(10.0, 6.0))
-                        .background(if is_sel {
-                            Color::argb(55, 59, 130, 246)
-                        } else {
-                            Color::argb(10, 255, 255, 255)
-                        })
-                        .border_brush(ThemeBrush::CardStroke)
-                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                        .on_pointer_pressed({
-                            let id = item.id.clone();
-                            let s = context.sender();
-                            move |_| {
-                                let _ = s.send(ProgMsg::SelectItem(id.clone()));
-                            }
-                        })
-                        .content(
-                            Grid::new()
-                                .columns([
-                                    GridLength::Pixel(34.0),
-                                    GridLength::Pixel(110.0),
-                                    GridLength::Pixel(74.0),
-                                    GridLength::STAR,
-                                ])
-                                .column_spacing(8.0)
-                                .children((
-                                    TextBlock::new()
-                                        .grid_column(0)
-                                        .text(format!("{}", idx + 1))
-                                        .font_size(12.0)
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                    Border::new()
-                                        .grid_column(1)
-                                        .padding(Thickness::xy(6.0, 2.0))
-                                        .corner_radius(CornerRadius::uniform(4.0))
-                                        .background(badge_bg)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .content(
-                                            TextBlock::new()
-                                                .text(item.status.label_i18n(lang))
-                                                .font_size(11.5),
-                                        ),
-                                    TextBlock::new()
-                                        .grid_column(2)
-                                        .text(quiet_str)
-                                        .font_size(12.0)
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                    StackPanel::new()
-                                        .grid_column(3)
-                                        .spacing(2.0)
-                                        .children(name_col),
-                                )),
-                        )
-                        .menu(ctx_menu),
+        let push_prog_item_row = |rows: &mut Vec<View>, idx: usize, item: &BulkUninstallEntryView| {
+            let is_sel = self.selected_id.as_deref() == Some(item.id.as_str());
+            let badge_bg = match item.status {
+                UninstallStatus::Completed => Color::argb(65, 34, 197, 94),
+                UninstallStatus::Failed | UninstallStatus::Protected => {
+                    Color::argb(70, 239, 68, 68)
+                }
+                UninstallStatus::Skipped => Color::argb(60, 234, 179, 8),
+                UninstallStatus::Uninstalling => Color::argb(70, 59, 130, 246),
+                _ => Color::argb(36, 148, 163, 184),
+            };
+            let quiet_str = if item.is_quiet {
+                tr_key(lang, "common.yes")
+            } else {
+                tr_key(lang, "common.no")
+            };
+            let ctx_menu = self.build_row_context_menu(context.sender());
+            let mut name_col = vec![TextBlock::new()
+                .text(&item.display_name)
+                .font_size(13.0)
+                .text_trimming(TextTrimming::CharacterEllipsis)
+                .into()];
+            if let Some(err) = &item.error_message {
+                name_col.push(
+                    TextBlock::new()
+                        .text(err)
+                        .font_size(11.0)
+                        .foreground(Color::argb(190, 210, 210, 210))
+                        .text_wrapping(TextWrapping::Wrap)
+                        .into(),
                 );
+            }
+
+            rows.push(
+                Border::new()
+                    .padding(Thickness::xy(10.0, 6.0))
+                    .background(if is_sel {
+                        Color::argb(55, 59, 130, 246)
+                    } else {
+                        Color::argb(10, 255, 255, 255)
+                    })
+                    .border_brush(ThemeBrush::CardStroke)
+                    .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
+                    .on_pointer_pressed({
+                        let id = item.id.clone();
+                        let s = context.sender();
+                        move |_| {
+                            let _ = s.send(ProgMsg::SelectItem(id.clone()));
+                        }
+                    })
+                    .content(
+                        Grid::new()
+                            .columns([
+                                GridLength::Pixel(46.0),
+                                GridLength::Pixel(115.0),
+                                GridLength::Pixel(92.0),
+                                GridLength::STAR,
+                            ])
+                            .column_spacing(8.0)
+                            .children((
+                                TextBlock::new()
+                                    .grid_column(0)
+                                    .text(format!("{}", idx + 1))
+                                    .font_size(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                                Border::new()
+                                    .grid_column(1)
+                                    .padding(Thickness::xy(6.0, 2.0))
+                                    .corner_radius(CornerRadius::uniform(4.0))
+                                    .background(badge_bg)
+                                    .vertical_alignment(VerticalAlignment::Center)
+                                    .content(
+                                        TextBlock::new()
+                                            .text(item.status.label_i18n(lang))
+                                            .font_size(11.5),
+                                    ),
+                                TextBlock::new()
+                                    .grid_column(2)
+                                    .text(quiet_str)
+                                    .font_size(12.0)
+                                    .vertical_alignment(VerticalAlignment::Center),
+                                StackPanel::new()
+                                    .grid_column(3)
+                                    .spacing(2.0)
+                                    .children(name_col),
+                            )),
+                    )
+                    .menu(ctx_menu),
+            );
+        };
+
+        match self.sort_col {
+            ProgSortCol::Status => {
+                let mut status_order = [
+                    UninstallStatus::Uninstalling,
+                    UninstallStatus::Paused,
+                    UninstallStatus::Waiting,
+                    UninstallStatus::Failed,
+                    UninstallStatus::Protected,
+                    UninstallStatus::Skipped,
+                    UninstallStatus::Completed,
+                ];
+                if !self.sort_asc {
+                    status_order.reverse();
+                }
+                for st in status_order {
+                    let group_items: Vec<(usize, &BulkUninstallEntryView)> = snap
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.status == st)
+                        .collect();
+                    if group_items.is_empty() {
+                        continue;
+                    }
+                    push_prog_group_hdr(
+                        &mut table_rows,
+                        format!("{} ({})", st.label_i18n(lang), group_items.len()),
+                    );
+                    for (idx, item) in group_items {
+                        push_prog_item_row(&mut table_rows, idx, item);
+                    }
+                }
+            }
+            ProgSortCol::Id => {
+                let mut items: Vec<(usize, &BulkUninstallEntryView)> =
+                    snap.entries.iter().enumerate().collect();
+                if !self.sort_asc {
+                    items.reverse();
+                }
+                for (idx, item) in items {
+                    push_prog_item_row(&mut table_rows, idx, item);
+                }
+            }
+            ProgSortCol::Quiet => {
+                let order = if self.sort_asc {
+                    [true, false]
+                } else {
+                    [false, true]
+                };
+                for q_val in order {
+                    let mut group_items: Vec<(usize, &BulkUninstallEntryView)> = snap
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| e.is_quiet == q_val)
+                        .collect();
+                    if group_items.is_empty() {
+                        continue;
+                    }
+                    group_items.sort_by(|(ia, a), (ib, b)| {
+                        a.display_name
+                            .to_ascii_lowercase()
+                            .cmp(&b.display_name.to_ascii_lowercase())
+                            .then_with(|| ia.cmp(ib))
+                    });
+                    let q_lbl = if q_val {
+                        tr_key(lang, "common.yes")
+                    } else {
+                        tr_key(lang, "common.no")
+                    };
+                    push_prog_group_hdr(
+                        &mut table_rows,
+                        format!("{}: {} ({})", tr_key(lang, "prog.col_quiet"), q_lbl, group_items.len()),
+                    );
+                    for (idx, item) in group_items {
+                        push_prog_item_row(&mut table_rows, idx, item);
+                    }
+                }
+            }
+            ProgSortCol::Name => {
+                let mut items: Vec<(usize, &BulkUninstallEntryView)> =
+                    snap.entries.iter().enumerate().collect();
+                items.sort_by(|(ia, a), (ib, b)| {
+                    let ord = a
+                        .display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                        .then_with(|| ia.cmp(ib));
+                    if self.sort_asc { ord } else { ord.reverse() }
+                });
+                let mut grouped: std::collections::BTreeMap<char, Vec<(usize, &BulkUninstallEntryView)>> =
+                    std::collections::BTreeMap::new();
+                for (idx, item) in items {
+                    let ch = item
+                        .display_name
+                        .trim_start()
+                        .chars()
+                        .next()
+                        .map(|c| {
+                            let up = c.to_ascii_uppercase();
+                            if up.is_ascii_alphanumeric() { up } else { '#' }
+                        })
+                        .unwrap_or('#');
+                    grouped.entry(ch).or_default().push((idx, item));
+                }
+                let keys: Vec<char> = if self.sort_asc {
+                    grouped.keys().copied().collect()
+                } else {
+                    grouped.keys().copied().rev().collect()
+                };
+                for k in keys {
+                    if let Some(group_items) = grouped.remove(&k) {
+                        push_prog_group_hdr(&mut table_rows, format!("{k} ({})", group_items.len()));
+                        for (idx, item) in group_items {
+                            push_prog_item_row(&mut table_rows, idx, item);
+                        }
+                    }
+                }
             }
         }
 
@@ -1917,6 +2092,13 @@ impl PartialEq for JunkReviewInput {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum JunkSortCol {
+    Confidence,
+    Path,
+    AppName,
+}
+
 #[derive(Clone)]
 pub enum JunkWinMsg {
     ToggleSelected(usize, bool),
@@ -1924,6 +2106,7 @@ pub enum JunkWinMsg {
     SelectDownTo(usize),
     SelectAll(bool),
     ToggleMoveToTrash(bool),
+    SortBy(JunkSortCol),
     FocusRow(usize),
     OpenFocused(Option<usize>),
     CopyFocused(Option<usize>),
@@ -1934,6 +2117,7 @@ pub enum JunkWinMsg {
     KillLockingProcsAndDelete,
     ContinueWithoutKillingProcs,
     BackupAskResult(Option<bool>), // Some(true)=Yes pick/auto, Some(false)=No backup, None=Cancel
+    OpenBackupFolderPicker,
     CloseDialog,
     KeepAndClose,
 }
@@ -1957,8 +2141,12 @@ pub struct JunkReviewWindow {
     move_to_trash: bool,
     backup_mode: YesNoAsk,
     backup_dir: PathBuf,
+    sort_col: JunkSortCol,
+    sort_asc: bool,
     focused_idx: Option<usize>,
     sub_dialog: JunkSubDialog,
+    picking_backup: bool,
+    picker_timer: Option<ComponentTimer>,
     transitioned: bool,
 }
 
@@ -1990,13 +2178,17 @@ impl Component for JunkReviewWindow {
             move_to_trash: plan.app_settings.junk_move_to_trash,
             backup_mode: plan.app_settings.backup_leftovers_mode,
             backup_dir: plan.app_settings.effective_backup_dir(),
+            sort_col: JunkSortCol::Confidence,
+            sort_asc: false,
             focused_idx: None,
             sub_dialog: JunkSubDialog::None,
+            picking_backup: false,
+            picker_timer: None,
             transitioned: false,
         }
     }
 
-    fn update(&mut self, message: JunkWinMsg, _context: &ComponentContext<Self>) {
+    fn update(&mut self, message: JunkWinMsg, context: &ComponentContext<Self>) {
         match message {
             JunkWinMsg::ToggleSelected(idx, v) => {
                 if let Some(n) = self.nodes.get_mut(idx) {
@@ -2035,6 +2227,14 @@ impl Component for JunkReviewWindow {
                 }
             }
             JunkWinMsg::ToggleMoveToTrash(v) => self.move_to_trash = v,
+            JunkWinMsg::SortBy(col) => {
+                if self.sort_col == col {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort_col = col;
+                    self.sort_asc = col != JunkSortCol::Confidence;
+                }
+            }
             JunkWinMsg::FocusRow(idx) => self.focused_idx = Some(idx),
             JunkWinMsg::OpenFocused(explicit) => {
                 let idx = explicit.or(self.focused_idx);
@@ -2115,12 +2315,22 @@ impl Component for JunkReviewWindow {
                 self.sub_dialog = JunkSubDialog::None;
                 match choice {
                     Some(true) => {
-                        let picked = win32::pick_folder(tr_key(self.lang, "junk.ask_backup_msg"));
-                        let bdir = picked.unwrap_or_else(|| self.backup_dir.clone());
-                        self.launch_delete(Some(bdir));
+                        // Let WinUI finish closing ContentDialog before opening modal folder picker.
+                        self.picking_backup = true;
+                        self.picker_timer = Some(context.set_timeout(
+                            std::time::Duration::from_millis(60),
+                            JunkWinMsg::OpenBackupFolderPicker,
+                        ));
                     }
                     Some(false) => self.launch_delete(None),
                     None => {}
+                }
+            }
+            JunkWinMsg::OpenBackupFolderPicker => {
+                self.picker_timer = None;
+                self.picking_backup = false;
+                if let Some(bdir) = win32::pick_folder(tr_key(self.lang, "junk.ask_backup_msg")) {
+                    self.launch_delete(Some(bdir));
                 }
             }
             JunkWinMsg::CloseDialog => self.sub_dialog = JunkSubDialog::None,
@@ -2137,18 +2347,20 @@ impl Component for JunkReviewWindow {
 
     fn view(&self, _input: &JunkReviewInput, context: &mut ViewContext<Self>) -> View {
         let lang = self.lang;
-        context.window_visuals(
-            WindowVisuals::new()
-                .backdrop(SystemBackdrop::Mica)
-                .theme(self.win_theme)
-                .client_size(940.0, 620.0)
-                .constraints(WindowConstraints {
-                    min_width: Some(740.0),
-                    min_height: Some(500.0),
-                    max_width: None,
-                    max_height: None,
-                }),
-        );
+        let mut visuals = WindowVisuals::new()
+            .backdrop(SystemBackdrop::Mica)
+            .theme(self.win_theme)
+            .client_size(940.0, 620.0)
+            .constraints(WindowConstraints {
+                min_width: Some(740.0),
+                min_height: Some(500.0),
+                max_width: None,
+                max_height: None,
+            });
+        if let Some(pos) = center_window_position(940.0, 620.0) {
+            visuals = visuals.initial_position(pos);
+        }
+        context.window_visuals(visuals);
         context.window_title(tr_key(lang, "junk.title_review"));
 
         let sel_count = self.nodes.iter().filter(|n| n.selected).count();
@@ -2167,15 +2379,50 @@ impl Component for JunkReviewWindow {
             .map(|(i, _)| i)
             .collect();
 
-        let level_order = [
-            ConfidenceLevel::VeryGood,
-            ConfidenceLevel::Good,
-            ConfidenceLevel::Questionable,
-            ConfidenceLevel::Bad,
-        ];
+        let make_sort_hdr = |label: &str, col: JunkSortCol, grid_col: i32| -> View {
+            let active = self.sort_col == col;
+            let content: View = if active {
+                StackPanel::new()
+                    .orientation(Orientation::Horizontal)
+                    .spacing(5.0)
+                    .children((
+                        TextBlock::new()
+                            .text(label)
+                            .font_weight(FontWeight::SEMI_BOLD)
+                            .font_size(12.0)
+                            .vertical_alignment(VerticalAlignment::Center),
+                        FontIcon::new()
+                            .glyph(if self.sort_asc {
+                                "\u{E70E}"
+                            } else {
+                                "\u{E70D}"
+                            })
+                            .font_size(10.0)
+                            .vertical_alignment(VerticalAlignment::Center),
+                    ))
+                    .into()
+            } else {
+                TextBlock::new()
+                    .text(label)
+                    .font_weight(FontWeight::SEMI_BOLD)
+                    .font_size(12.0)
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .into()
+            };
+            Button::new()
+                .grid_column(grid_col)
+                .style(ButtonStyle::Subtle)
+                .horizontal_alignment(HorizontalAlignment::Stretch)
+                .horizontal_content_alignment(HorizontalAlignment::Left)
+                .padding(Thickness::xy(4.0, 2.0))
+                .content(content)
+                .on_click(context.message(JunkWinMsg::SortBy(col)))
+                .into()
+        };
+
         let mut table_rows: Vec<View> = vec![
             Border::new()
-                .padding(Thickness::xy(10.0, 6.0))
+                .padding(Thickness::xy(10.0, 4.0))
                 .background(Color::argb(24, 255, 255, 255))
                 .content(
                     Grid::new()
@@ -2189,155 +2436,270 @@ impl Component for JunkReviewWindow {
                         .column_spacing(8.0)
                         .children((
                             TextBlock::new().grid_column(0).text(""),
-                            TextBlock::new()
-                                .grid_column(1)
-                                .text(tr_key(lang, "junk.col_safety"))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .font_size(12.0),
-                            TextBlock::new()
-                                .grid_column(2)
-                                .text(tr_key(lang, "junk.col_path"))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .font_size(12.0),
-                            TextBlock::new()
-                                .grid_column(3)
-                                .text(tr_key(lang, "junk.col_app"))
-                                .font_weight(FontWeight::SEMI_BOLD)
-                                .font_size(12.0),
+                            make_sort_hdr(tr_key(lang, "junk.col_safety"), JunkSortCol::Confidence, 1),
+                            make_sort_hdr(tr_key(lang, "junk.col_path"), JunkSortCol::Path, 2),
+                            make_sort_hdr(tr_key(lang, "junk.col_app"), JunkSortCol::AppName, 3),
                             TextBlock::new().grid_column(4).text(""),
                         )),
                 )
                 .into(),
         ];
 
-        for lvl in level_order {
-            let group: Vec<usize> = visible_indices
-                .iter()
-                .copied()
-                .filter(|&i| self.nodes[i].level() == lvl)
-                .collect();
-            if group.is_empty() {
-                continue;
-            }
-            let (bg, lbl) = confidence_badge(lvl, lang);
-            table_rows.push(
+        let build_junk_row = |idx: usize| -> View {
+            let node = &self.nodes[idx];
+            let (bg, lbl) = confidence_badge(node.level(), lang);
+            let is_focused = self.focused_idx == Some(idx);
+            let was_selected = node.selected;
+            let row_sender = context.sender();
+            let menu = Menu::new(
+                [
+                    MenuItem::item_with_icon(
+                        "open",
+                        tr_key(lang, "common.open"),
+                        Icon::font("\u{E8E5}"),
+                    ),
+                    MenuItem::item_with_icon(
+                        "copy",
+                        tr_key(lang, "dlg.clip.copy"),
+                        Icon::font("\u{E8C8}"),
+                    ),
+                    MenuItem::item_with_icon(
+                        "details",
+                        tr_key(lang, "junk.details"),
+                        Icon::font("\u{E946}"),
+                    ),
+                ],
+                move |key: Key| {
+                    let msg = match key.as_str() {
+                        Some("open") => JunkWinMsg::OpenFocused(Some(idx)),
+                        Some("copy") => JunkWinMsg::CopyFocused(Some(idx)),
+                        Some("details") => JunkWinMsg::ShowDetails(idx),
+                        _ => return,
+                    };
+                    let _ = row_sender.send(msg);
+                },
+            );
+            let full_target = node.kind.display_target();
+            let target_txt = if node.size_kb() > 0 {
+                format!(
+                    "{full_target} ({} • {})",
+                    node.category,
+                    format_kb(node.size_kb())
+                )
+            } else {
+                format!("{full_target} ({})", node.category)
+            };
+            let full_tip = Tooltip::rich(
+                TextBlock::new()
+                    .text(&full_target)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .max_width(680.0),
+            );
+            let (row_bg, left_accent) = if is_focused {
+                (Color::argb(65, 59, 130, 246), Color::argb(255, 59, 130, 246))
+            } else if was_selected {
+                (Color::argb(22, 30, 144, 255), Color::argb(0, 0, 0, 0))
+            } else {
+                (Color::argb(0, 0, 0, 0), Color::argb(0, 0, 0, 0))
+            };
+
+            Border::new()
+                .padding(Thickness::xy(8.0, 5.0))
+                .background(row_bg)
+                .border_brush(left_accent)
+                .border_thickness(Thickness::new(3.0, 0.0, 0.0, 0.0))
+                .on_pointer_pressed({
+                    let s = context.sender();
+                    move |_| {
+                        let _ = s.send(JunkWinMsg::FocusRow(idx));
+                    }
+                })
+                .on_double_tapped({
+                    let s = context.sender();
+                    move || {
+                        let _ = s.send(JunkWinMsg::ToggleSelected(idx, !was_selected));
+                    }
+                })
+                .content(
+                    Grid::new()
+                        .columns([
+                            GridLength::Pixel(30.0),
+                            GridLength::Pixel(150.0),
+                            GridLength::STAR,
+                            GridLength::Pixel(220.0),
+                            GridLength::Pixel(74.0),
+                        ])
+                        .column_spacing(8.0)
+                        .children((
+                            CheckBox::new()
+                                .grid_column(0)
+                                .is_checked(was_selected)
+                                .min_width(24.0)
+                                .on_click(context.message(JunkWinMsg::ToggleSelected(
+                                    idx,
+                                    !was_selected,
+                                ))),
+                            Border::new()
+                                .grid_column(1)
+                                .padding(Thickness::xy(6.0, 2.0))
+                                .corner_radius(CornerRadius::uniform(4.0))
+                                .background(bg)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .content(
+                                    TextBlock::new()
+                                        .text(format!("{lbl} ({:+})", node.raw_score()))
+                                        .font_size(11.5),
+                                ),
+                            TextBlock::new()
+                                .grid_column(2)
+                                .text(target_txt)
+                                .font_size(12.0)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .tooltip_with(full_tip.clone()),
+                            TextBlock::new()
+                                .grid_column(3)
+                                .text(&node.app_name)
+                                .font_size(12.0)
+                                .text_trimming(TextTrimming::CharacterEllipsis)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            Button::new()
+                                .grid_column(4)
+                                .padding(Thickness::xy(6.0, 3.0))
+                                .content(
+                                    TextBlock::new()
+                                        .text(tr_key(lang, "junk.details"))
+                                        .font_size(11.5),
+                                )
+                                .on_click(context.message(JunkWinMsg::ShowDetails(idx))),
+                        )),
+                )
+                .tooltip_with(full_tip)
+                .menu(menu)
+        };
+
+        let push_junk_group_hdr = |rows: &mut Vec<View>, title: String| {
+            rows.push(
                 Border::new()
                     .padding(Thickness::xy(10.0, 4.0))
                     .background(Color::argb(18, 96, 165, 250))
                     .content(
                         TextBlock::new()
-                            .text(format!("{lbl} ({})", group.len()))
+                            .text(title)
                             .font_size(12.0)
                             .font_weight(FontWeight::SEMI_BOLD),
                     )
                     .into(),
             );
-            for idx in group {
-                let node = &self.nodes[idx];
-                let row_sender = context.sender();
-                let menu = Menu::new(
-                    [
-                        MenuItem::item_with_icon(
-                            "open",
-                            tr_key(lang, "common.open"),
-                            Icon::font("\u{E8E5}"),
-                        ),
-                        MenuItem::item_with_icon(
-                            "copy",
-                            tr_key(lang, "dlg.clip.copy"),
-                            Icon::font("\u{E8C8}"),
-                        ),
-                        MenuItem::item_with_icon(
-                            "details",
-                            tr_key(lang, "junk.details"),
-                            Icon::font("\u{E946}"),
-                        ),
-                    ],
-                    move |key: Key| {
-                        let msg = match key.as_str() {
-                            Some("open") => JunkWinMsg::OpenFocused(Some(idx)),
-                            Some("copy") => JunkWinMsg::CopyFocused(Some(idx)),
-                            Some("details") => JunkWinMsg::ShowDetails(idx),
-                            _ => return,
-                        };
-                        let _ = row_sender.send(msg);
-                    },
-                );
-                let target_txt = if node.size_kb() > 0 {
-                    format!(
-                        "{} ({} • {})",
-                        node.kind.display_target(),
-                        node.category,
-                        format_kb(node.size_kb())
-                    )
-                } else {
-                    format!("{} ({})", node.kind.display_target(), node.category)
-                };
+        };
 
-                table_rows.push(
-                    Border::new()
-                        .padding(Thickness::xy(10.0, 5.0))
-                        .border_brush(ThemeBrush::CardStroke)
-                        .border_thickness(Thickness::new(0.0, 0.0, 0.0, 1.0))
-                        .on_pointer_pressed({
-                            let s = context.sender();
-                            move |_| {
-                                let _ = s.send(JunkWinMsg::FocusRow(idx));
-                            }
+        match self.sort_col {
+            JunkSortCol::Confidence => {
+                let mut order = [
+                    ConfidenceLevel::VeryGood,
+                    ConfidenceLevel::Good,
+                    ConfidenceLevel::Questionable,
+                    ConfidenceLevel::Bad,
+                ];
+                if self.sort_asc {
+                    order.reverse();
+                }
+                for lvl in order {
+                    let mut group: Vec<usize> = visible_indices
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.nodes[i].level() == lvl)
+                        .collect();
+                    if group.is_empty() {
+                        continue;
+                    }
+                    group.sort_by(|&a, &b| {
+                        let score_cmp = if self.sort_asc {
+                            self.nodes[a].raw_score().cmp(&self.nodes[b].raw_score())
+                        } else {
+                            self.nodes[b].raw_score().cmp(&self.nodes[a].raw_score())
+                        };
+                        score_cmp.then_with(|| {
+                            self.nodes[a]
+                                .kind
+                                .display_target()
+                                .to_ascii_lowercase()
+                                .cmp(&self.nodes[b].kind.display_target().to_ascii_lowercase())
                         })
-                        .content(
-                            Grid::new()
-                                .columns([
-                                    GridLength::Pixel(30.0),
-                                    GridLength::Pixel(150.0),
-                                    GridLength::STAR,
-                                    GridLength::Pixel(220.0),
-                                    GridLength::Pixel(74.0),
-                                ])
-                                .column_spacing(8.0)
-                                .children((
-                                    CheckBox::new()
-                                        .grid_column(0)
-                                        .is_checked(node.selected)
-                                        .min_width(24.0)
-                                        .on_is_checked_changed(context.callback(
-                                            move |v: Option<bool>| {
-                                                JunkWinMsg::ToggleSelected(idx, v.unwrap_or(false))
-                                            },
-                                        )),
-                                    Border::new()
-                                        .grid_column(1)
-                                        .padding(Thickness::xy(6.0, 2.0))
-                                        .corner_radius(CornerRadius::uniform(4.0))
-                                        .background(bg)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .content(
-                                            TextBlock::new()
-                                                .text(format!("{lbl} ({:+})", node.raw_score()))
-                                                .font_size(11.5),
-                                        ),
-                                    TextBlock::new()
-                                        .grid_column(2)
-                                        .text(target_txt)
-                                        .font_size(12.0)
-                                        .text_trimming(TextTrimming::CharacterEllipsis)
-                                        .vertical_alignment(VerticalAlignment::Center)
-                                        .tooltip(node.kind.display_target()),
-                                    TextBlock::new()
-                                        .grid_column(3)
-                                        .text(&node.app_name)
-                                        .font_size(12.0)
-                                        .text_trimming(TextTrimming::CharacterEllipsis)
-                                        .vertical_alignment(VerticalAlignment::Center),
-                                    Button::new()
-                                        .grid_column(4)
-                                        .padding(Thickness::xy(6.0, 3.0))
-                                        .content(TextBlock::new().text(tr_key(lang, "junk.details")).font_size(11.5))
-                                        .on_click(context.message(JunkWinMsg::ShowDetails(idx))),
-                                )),
-                        )
-                        .menu(menu),
-                );
+                    });
+                    let (_, lbl) = confidence_badge(lvl, lang);
+                    push_junk_group_hdr(&mut table_rows, format!("{lbl} ({})", group.len()));
+                    for idx in group {
+                        table_rows.push(build_junk_row(idx));
+                    }
+                }
+            }
+            JunkSortCol::Path => {
+                let mut grouped: std::collections::BTreeMap<String, (String, Vec<usize>)> =
+                    std::collections::BTreeMap::new();
+                for idx in visible_indices {
+                    let label = junk_path_group_key(&self.nodes[idx]);
+                    let sort_key = label.to_ascii_lowercase();
+                    grouped
+                        .entry(sort_key)
+                        .or_insert_with(|| (label, Vec::new()))
+                        .1
+                        .push(idx);
+                }
+                let keys: Vec<String> = if self.sort_asc {
+                    grouped.keys().cloned().collect()
+                } else {
+                    grouped.keys().cloned().rev().collect()
+                };
+                for k in keys {
+                    if let Some((label, mut group)) = grouped.remove(&k) {
+                        group.sort_by(|&a, &b| {
+                            let pa = self.nodes[a].kind.display_target().to_ascii_lowercase();
+                            let pb = self.nodes[b].kind.display_target().to_ascii_lowercase();
+                            if self.sort_asc { pa.cmp(&pb) } else { pb.cmp(&pa) }
+                        });
+                        push_junk_group_hdr(&mut table_rows, format!("{label} ({})", group.len()));
+                        for idx in group {
+                            table_rows.push(build_junk_row(idx));
+                        }
+                    }
+                }
+            }
+            JunkSortCol::AppName => {
+                let mut grouped: std::collections::BTreeMap<String, (String, Vec<usize>)> =
+                    std::collections::BTreeMap::new();
+                for idx in visible_indices {
+                    let raw = self.nodes[idx].app_name.trim();
+                    let label = if raw.is_empty() {
+                        tr_key(lang, "common.unknown").to_string()
+                    } else {
+                        raw.to_string()
+                    };
+                    let sort_key = label.to_ascii_lowercase();
+                    grouped
+                        .entry(sort_key)
+                        .or_insert_with(|| (label, Vec::new()))
+                        .1
+                        .push(idx);
+                }
+                let keys: Vec<String> = if self.sort_asc {
+                    grouped.keys().cloned().collect()
+                } else {
+                    grouped.keys().cloned().rev().collect()
+                };
+                for k in keys {
+                    if let Some((label, mut group)) = grouped.remove(&k) {
+                        group.sort_by(|&a, &b| {
+                            let pa = self.nodes[a].kind.display_target().to_ascii_lowercase();
+                            let pb = self.nodes[b].kind.display_target().to_ascii_lowercase();
+                            pa.cmp(&pb)
+                        });
+                        push_junk_group_hdr(&mut table_rows, format!("{label} ({})", group.len()));
+                        for idx in group {
+                            table_rows.push(build_junk_row(idx));
+                        }
+                    }
+                }
             }
         }
 
@@ -2373,7 +2735,7 @@ impl Component for JunkReviewWindow {
             );
 
         let controls_row = Grid::new()
-            .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .columns([GridLength::Auto, GridLength::Auto, GridLength::STAR])
             .column_spacing(10.0)
             .children((
                 CheckBox::new()
@@ -2418,11 +2780,8 @@ impl Component for JunkReviewWindow {
                     ))
                     .font_weight(FontWeight::SEMI_BOLD)
                     .horizontal_alignment(HorizontalAlignment::Right)
-                    .vertical_alignment(VerticalAlignment::Center),
-                Button::new()
-                    .grid_column(3)
-                    .content(tr_key(lang, "junk.export"))
-                    .on_click(context.message(JunkWinMsg::ExportRegBackup)),
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .text_trimming(TextTrimming::CharacterEllipsis),
             ));
 
         let table_card = Border::new()
@@ -2451,26 +2810,34 @@ impl Component for JunkReviewWindow {
             );
 
         let footer = Grid::new()
-            .columns([GridLength::STAR, GridLength::Auto])
+            .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+            .column_spacing(12.0)
             .children((
-                CheckBox::new()
+                Button::new()
                     .grid_column(0)
+                    .is_enabled(!self.picking_backup)
+                    .content(tr_key(lang, "junk.export"))
+                    .on_click(context.message(JunkWinMsg::ExportRegBackup)),
+                CheckBox::new()
+                    .grid_column(1)
+                    .is_enabled(!self.picking_backup)
                     .content(tr_key(lang, "leftovers.recycle"))
                     .is_checked(self.move_to_trash)
                     .on_is_checked_changed(context.callback(|v: Option<bool>| {
                         JunkWinMsg::ToggleMoveToTrash(v.unwrap_or(true))
                     })),
                 StackPanel::new()
-                    .grid_column(1)
+                    .grid_column(2)
                     .orientation(Orientation::Horizontal)
                     .spacing(8.0)
                     .children((
                         Button::new()
+                            .is_enabled(!self.picking_backup)
                             .content(tr_key(lang, "junk.keep_close"))
                             .on_click(context.message(JunkWinMsg::KeepAndClose)),
                         Button::new()
                             .style(ButtonStyle::Accent)
-                            .is_enabled(sel_count > 0)
+                            .is_enabled(sel_count > 0 && !self.picking_backup)
                             .content(tr_key(lang, "junk.delete_sel"))
                             .on_click(context.message(JunkWinMsg::DeleteClicked)),
                     )),
@@ -2673,6 +3040,40 @@ impl JunkReviewWindow {
                 root.content_dialog(dlg)
             }
         }
+    }
+}
+
+fn junk_path_group_key(node: &JunkNode) -> String {
+    match &node.kind {
+        JunkKind::RegistryKey { full_path } | JunkKind::RegistryValue { full_path, .. } => {
+            let parts: Vec<&str> = full_path.split('\\').filter(|s| !s.is_empty()).collect();
+            match (parts.first(), parts.get(1)) {
+                (Some(h), Some(s)) => format!("{h}\\{s}"),
+                (Some(h), None) => (*h).to_string(),
+                _ => "Registry".to_string(),
+            }
+        }
+        JunkKind::FileSystem { path, .. } => {
+            let s = path.to_string_lossy();
+            let lc = s.to_ascii_lowercase();
+            if lc.contains(r"\appdata\local\") {
+                r"AppData\Local".to_string()
+            } else if lc.contains(r"\appdata\roaming\") {
+                r"AppData\Roaming".to_string()
+            } else if lc.contains(r"\appdata\locallow\") {
+                r"AppData\LocalLow".to_string()
+            } else if lc.contains(r"\start menu\") {
+                "Start Menu".to_string()
+            } else {
+                let parts: Vec<&str> = s.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+                match (parts.first(), parts.get(1)) {
+                    (Some(d), Some(sub)) => format!("{d}\\{sub}"),
+                    (Some(d), None) => format!("{d}\\"),
+                    _ => "File System".to_string(),
+                }
+            }
+        }
+        JunkKind::Startup { entry } => format!("Startup ({})", entry.kind.label()),
     }
 }
 

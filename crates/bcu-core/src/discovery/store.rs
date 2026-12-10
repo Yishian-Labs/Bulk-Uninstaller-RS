@@ -4,7 +4,7 @@
 use crate::model::{
     AppEntry, CertificateStatus, DiscoverySource, MachineType, UninstallerType,
 };
-use crate::win32::{resolve_indirect_string, unix_secs_to_ymd};
+use crate::win32::{extract_icon_bmp, resolve_indirect_string, unix_secs_to_ymd};
 use std::path::{Path, PathBuf};
 use windows::core::HSTRING;
 use windows::ApplicationModel::PackageSignatureKind;
@@ -24,6 +24,58 @@ fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
     }
 }
 
+fn extract_xml_attr(xml: &str, attr: &str) -> Option<String> {
+    let needle = format!("{attr}=\"");
+    let start = xml.find(&needle)? + needle.len();
+    let end = xml[start..].find('"')? + start;
+    let val = xml[start..end].trim();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn is_valid_icon_image(bytes: &[u8]) -> bool {
+    if bytes.len() < 128 {
+        return false;
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") && bytes.len() >= 24 {
+        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        if w <= 2 || h <= 2 {
+            return false;
+        }
+    }
+    true
+}
+
+fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
+    let raw = uri.strip_prefix("file:///")?;
+    let mut decoded = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    decoded.push(val as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        decoded.push(if bytes[i] == b'/' {
+            '\\'
+        } else {
+            bytes[i] as char
+        });
+        i += 1;
+    }
+    let p = PathBuf::from(decoded);
+    p.is_file().then_some(p)
+}
+
 fn find_logo_bytes(install_dir: &Path, logo_rel: Option<&str>) -> Option<(PathBuf, Vec<u8>)> {
     let rel = logo_rel?;
     let clean_rel = rel.trim_start_matches(['/', '\\']).replace('/', "\\");
@@ -38,12 +90,18 @@ fn find_logo_bytes(install_dir: &Path, logo_rel: Option<&str>) -> Option<(PathBu
         candidates.push(parent.join(format!("{stem}.scale-125.{ext}")));
         candidates.push(parent.join(format!("{stem}.scale-150.{ext}")));
         candidates.push(parent.join(format!("{stem}.scale-200.{ext}")));
+        candidates.push(parent.join(format!("{stem}.scale-400.{ext}")));
+        candidates.push(parent.join(format!("{stem}.targetsize-48.{ext}")));
+        candidates.push(parent.join(format!("{stem}.targetsize-32.{ext}")));
+        candidates.push(parent.join(format!("{stem}.targetsize-24.{ext}")));
         candidates.push(parent.join("en-us").join(format!("{stem}.{ext}")));
     }
     for cand in candidates {
         if cand.is_file() {
             if let Ok(bytes) = std::fs::read(&cand) {
-                return Some((cand, bytes));
+                if is_valid_icon_image(&bytes) {
+                    return Some((cand, bytes));
+                }
             }
         }
     }
@@ -166,6 +224,8 @@ fn discover_store_apps_inner() -> Vec<AppEntry> {
 
         let sig_kind = pkg.SignatureKind().ok();
         let is_protected = sig_kind == Some(PackageSignatureKind::System);
+        let is_developer = sig_kind == Some(PackageSignatureKind::Developer);
+        let is_store_signed = sig_kind == Some(PackageSignatureKind::Store);
         let in_windir = install_path
             .as_deref()
             .is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().starts_with(&windir_lc));
@@ -181,15 +241,82 @@ fn discover_store_apps_inner() -> Vec<AppEntry> {
             }
         });
 
+        let effective_path = pkg
+            .EffectivePath()
+            .ok()
+            .map(|s| PathBuf::from(s.to_string()))
+            .filter(|p| p.is_dir());
+        let external_path = pkg
+            .EffectiveExternalPath()
+            .ok()
+            .map(|s| PathBuf::from(s.to_string()))
+            .filter(|p| p.is_dir());
+
         let logo_rel = manifest_xml
             .as_deref()
             .and_then(|x| extract_xml_tag(x, "Logo"));
-        let (display_icon, icon_bytes) = match (install_path.as_deref(), logo_rel.as_deref()) {
-            (Some(dir), Some(rel)) => match find_logo_bytes(dir, Some(rel)) {
-                Some((p, bytes)) => (Some(p.to_string_lossy().to_string()), Some(bytes)),
-                None => (None, None),
-            },
-            _ => (None, None),
+
+        // 1. Check WinRT resolved Logo URI (handles split scale packages + external locations)
+        let mut icon_hit: Option<(PathBuf, Vec<u8>)> = pkg
+            .Logo()
+            .ok()
+            .and_then(|u| u.AbsoluteUri().ok())
+            .and_then(|s| file_uri_to_path(&s.to_string()))
+            .and_then(|p| {
+                let bytes = std::fs::read(&p).ok()?;
+                is_valid_icon_image(&bytes).then_some((p, bytes))
+            });
+
+        // 2. Probe external, effective, and installed paths with <Logo>
+        if icon_hit.is_none() {
+            if let Some(rel) = logo_rel.as_deref() {
+                for dir in external_path
+                    .iter()
+                    .chain(effective_path.iter())
+                    .chain(install_path.iter())
+                {
+                    if let Some(hit) = find_logo_bytes(dir, Some(rel)) {
+                        icon_hit = Some(hit);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 3. Sparse MSIX fallback: check <Application Executable="..."> inside external/parent folder (e.g. Zed.exe)
+        if icon_hit.is_none() {
+            if let Some(exe_rel) = manifest_xml
+                .as_deref()
+                .and_then(|x| extract_xml_attr(x, "Executable"))
+            {
+                let mut exe_cands = Vec::new();
+                for base in external_path.iter().chain(effective_path.iter()) {
+                    exe_cands.push(base.join(&exe_rel));
+                    if let Some(parent) = base.parent() {
+                        exe_cands.push(parent.join(&exe_rel));
+                    }
+                }
+                if pkg_name.starts_with("Microsoft.OneDrive") {
+                    if let Some(pf) = std::env::var_os("ProgramFiles") {
+                        let od = PathBuf::from(pf).join("Microsoft OneDrive");
+                        exe_cands.push(od.join("OneDrive.exe"));
+                        exe_cands.push(od.join("OneDrive.App.exe"));
+                    }
+                }
+                for cand in exe_cands {
+                    if cand.is_file() {
+                        if let Some(bytes) = extract_icon_bmp(&cand, 0) {
+                            icon_hit = Some((cand, bytes));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let (display_icon, icon_bytes) = match icon_hit {
+            Some((p, bytes)) => (Some(p.to_string_lossy().to_string()), Some(bytes)),
+            None => (None, None),
         };
 
         let rating_id = full_name
@@ -229,8 +356,10 @@ fn discover_store_apps_inner() -> Vec<AppEntry> {
             uninstaller_kind: UninstallerType::StoreApp,
             discovery_source: DiscoverySource::StoreApp,
             is_64_bit: arch,
-            certificate: if is_protected {
+            certificate: if is_protected || is_store_signed {
                 CertificateStatus::Verified
+            } else if is_developer {
+                CertificateStatus::Unverified
             } else {
                 CertificateStatus::Unknown
             },
@@ -251,4 +380,26 @@ fn discover_store_apps_inner() -> Vec<AppEntry> {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_rejects_dummy_1x1_png_and_extracts_xml_attr() {
+        let mut dummy_1x1 = vec![0u8; 140];
+        dummy_1x1[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        dummy_1x1[16..20].copy_from_slice(&1u32.to_be_bytes());
+        dummy_1x1[20..24].copy_from_slice(&1u32.to_be_bytes());
+        assert!(!is_valid_icon_image(&dummy_1x1));
+
+        let mut real_png = dummy_1x1.clone();
+        real_png[16..20].copy_from_slice(&48u32.to_be_bytes());
+        real_png[20..24].copy_from_slice(&48u32.to_be_bytes());
+        assert!(is_valid_icon_image(&real_png));
+
+        let xml = r#"<Application Id="Zed" Executable="Zed.exe" />"#;
+        assert_eq!(extract_xml_attr(xml, "Executable").as_deref(), Some("Zed.exe"));
+    }
 }

@@ -1,9 +1,12 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 //! Bulk-Uninstaller-RS — Native WinUI 3 (`windows-reactor`) Desktop Application.
 
 mod app_shell;
 mod dialogs;
 mod leftovers_page;
 mod menus;
+mod migration_page;
 mod settings_page;
 mod sidebar;
 mod startup_page;
@@ -17,6 +20,7 @@ use bcu_core::{format_kb, AppSettings, ThemePreference};
 use dialogs::attach_active_dialog;
 use leftovers_page::build_leftovers_page;
 use menus::{build_command_bar, build_menu_bar};
+use migration_page::build_migration_page;
 use settings_page::build_settings_page;
 use sidebar::build_right_sidebar;
 use startup_page::{
@@ -96,6 +100,7 @@ impl Component for BulkUninstallerApp {
             NavSection::ScheduledTasks => build_tasks_page(self, context),
             NavSection::BrowserHelpers => build_bho_page(self, context),
             NavSection::Leftovers => build_leftovers_page(self, context),
+            NavSection::Migration => build_migration_page(self, context),
             NavSection::Settings => build_settings_page(self, context),
         };
 
@@ -157,6 +162,14 @@ impl Component for BulkUninstallerApp {
                 .content(bcu_core::tr_key(lang, "nav.leftovers"))
                 .icon(Icon::font("\u{EA99}"))
                 .is_selected(self.section == NavSection::Leftovers)
+                .into(),
+        );
+        nav_items.push(
+            NavigationViewItem::new()
+                .tag(NavSection::Migration.tag())
+                .content(bcu_core::tr_key(lang, "nav.migration"))
+                .icon(Icon::font("\u{E896}"))
+                .is_selected(self.section == NavSection::Migration)
                 .into(),
         );
 

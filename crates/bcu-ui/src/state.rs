@@ -1,6 +1,7 @@
 //! Application state, messages, and view-model helpers for Bulk-Uninstaller-RS.
 
 use crate::app_shell::{ExecutionPlan, MainShellBridge, ShellMsg, window_theme_from_pref};
+use crate::migration_page::{MigrationMsg, MigrationState};
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
     discover_installed_apps_progressive, export_apps_xml, export_batch_script, export_store_ps1,
@@ -46,6 +47,7 @@ pub enum NavSection {
     ScheduledTasks,
     BrowserHelpers,
     Leftovers,
+    Migration,
     Settings,
 }
 
@@ -58,6 +60,7 @@ impl NavSection {
             Self::ScheduledTasks => "tasks",
             Self::BrowserHelpers => "bho",
             Self::Leftovers => "leftovers",
+            Self::Migration => "migration",
             Self::Settings => "settings",
         }
     }
@@ -69,6 +72,7 @@ impl NavSection {
             "tasks" => Self::ScheduledTasks,
             "bho" => Self::BrowserHelpers,
             "leftovers" => Self::Leftovers,
+            "migration" => Self::Migration,
             "settings" => Self::Settings,
             _ => Self::Applications,
         }
@@ -107,6 +111,9 @@ pub enum ActiveDialog {
     },
     ConfirmDeleteReg {
         ids: Vec<String>,
+    },
+    ConfirmMigrationOverwrite {
+        out_dir: PathBuf,
     },
 }
 
@@ -164,6 +171,10 @@ impl PartialEq for ActiveDialog {
                 Self::RateApps { ids: b, score: s2 },
             ) => a == b && s1 == s2,
             (Self::ConfirmDeleteReg { ids: a }, Self::ConfirmDeleteReg { ids: b }) => a == b,
+            (
+                Self::ConfirmMigrationOverwrite { out_dir: a },
+                Self::ConfirmMigrationOverwrite { out_dir: b },
+            ) => a == b,
             _ => false,
         }
     }
@@ -556,6 +567,10 @@ pub enum Message {
     OpenJunkLocation(usize),
     ExportJunkBackupFile,
     CleanSelectedJunk,
+
+    // Migration module
+    Migration(MigrationMsg),
+    ConfirmMigrationExportOverwrite,
 }
 
 pub struct TreemapCache {
@@ -566,7 +581,8 @@ pub struct TreemapCache {
 pub struct BulkUninstallerApp {
     pub section: NavSection,
     pub apps: Vec<AppEntry>,
-    pub icon_cache: HashMap<String, EncodedImage>,
+    pub icon_cache: Rc<HashMap<String, EncodedImage>>,
+    pub icon_by_norm_name: Rc<HashMap<String, EncodedImage>>,
     pub filtered_indices: Vec<usize>,
     pub filtered_apps_snapshot: Rc<Vec<AppEntry>>,
     pub table_rows_snapshot: Rc<Vec<TableRowEntry>>,
@@ -673,6 +689,7 @@ pub struct BulkUninstallerApp {
     pub treemap_cache: RefCell<Option<TreemapCache>>,
     pub scan_progress_slot: Option<Arc<Mutex<Option<(Vec<AppEntry>, Vec<StartupEntryItem>)>>>>,
     pub scan_poll_timer: Option<ComponentTimer>,
+    pub migration: MigrationState,
 }
 
 impl BulkUninstallerApp {
@@ -713,7 +730,8 @@ impl BulkUninstallerApp {
         Self {
             section: NavSection::Applications,
             apps: Vec::new(),
-            icon_cache: HashMap::new(),
+            icon_cache: Rc::new(HashMap::new()),
+            icon_by_norm_name: Rc::new(HashMap::new()),
             filtered_indices: Vec::new(),
             filtered_apps_snapshot: Rc::new(Vec::new()),
             table_rows_snapshot: Rc::new(Vec::new()),
@@ -722,14 +740,19 @@ impl BulkUninstallerApp {
             is_scanning: apps_init,
             selected_ids: HashSet::new(),
             primary_selected_id: None,
-            sort_col: SortColumn::Name,
-            sort_asc: true,
+            sort_col: settings.sort_column,
+            sort_asc: settings.sort_ascending,
             collapsed_groups: HashSet::new(),
             basic_filter: BasicFilterState {
-                show_win_features: settings.discovery.scan_win_features,
-                show_updates: settings.discovery.scan_win_updates,
-                show_winget: settings.discovery.scan_winget,
+                hide_microsoft: settings.hide_microsoft,
+                display_orphans: settings.display_orphans,
+                show_system_components: settings.show_system_components,
+                show_protected: settings.show_protected_apps,
                 show_tweaks: settings.show_tweaks,
+                show_updates: settings.discovery.scan_win_updates,
+                show_win_features: settings.discovery.scan_win_features,
+                show_store_apps: settings.show_store_apps,
+                show_winget: settings.discovery.scan_winget,
                 ..BasicFilterState::default()
             },
             advanced_mode: init_adv_mode,
@@ -823,6 +846,7 @@ impl BulkUninstallerApp {
             treemap_cache: RefCell::new(None),
             scan_progress_slot: None,
             scan_poll_timer: None,
+            migration: MigrationState::default(),
         }
     }
 
@@ -855,18 +879,34 @@ impl BulkUninstallerApp {
             TableRowEntry::GroupHeader { .. } => false,
         }) {
             let metrics = self.table_scroll_metrics.get();
-            let row_h = 32.0_f64;
+            let mut row_top = 0.0_f64;
+            let mut total_h = 0.0_f64;
+            for (i, r) in self.table_rows_snapshot.iter().enumerate() {
+                let h = match r {
+                    TableRowEntry::GroupHeader { .. } => 32.0,
+                    TableRowEntry::App(_) => 33.0,
+                };
+                if i < row_pos {
+                    row_top += h;
+                }
+                total_h += h;
+            }
+            let row_h = 33.0_f64;
             let vp_h = if metrics.viewport_height > 40.0 {
                 metrics.viewport_height
             } else {
                 (self.window_size.height - 380.0).max(200.0)
             };
-            let row_top = (row_pos as f64) * row_h;
-            let target_y = (row_top - (vp_h - row_h) * 0.5).max(0.0);
+            let max_y = if metrics.extent_height > vp_h {
+                (metrics.extent_height - vp_h).max(0.0)
+            } else {
+                (total_h - vp_h).max(0.0)
+            };
+            let target_y = (row_top - (vp_h - row_h) * 0.5).clamp(0.0, max_y);
             let _ = self.table_scroll_ref.request_scroll_to(
                 metrics.horizontal_offset,
                 target_y,
-                true,
+                false,
                 |_| {},
             );
         }
@@ -953,15 +993,28 @@ impl BulkUninstallerApp {
     }
 
     pub fn rebuild_icon_cache(&mut self) {
-        self.icon_cache.clear();
+        let mut by_id = HashMap::with_capacity(self.apps.len());
+        let mut by_name = HashMap::with_capacity(self.apps.len());
         for app in &mut self.apps {
             if let Some(bytes) = app.icon_bytes.take() {
                 if !bytes.is_empty() {
                     let arc: Arc<[u8]> = Arc::from(bytes);
-                    self.icon_cache.insert(app.id.clone(), EncodedImage::new(arc));
+                    let img = EncodedImage::new(arc);
+                    let norm_name: String = app
+                        .display_name_trimmed()
+                        .chars()
+                        .filter(char::is_ascii_alphanumeric)
+                        .map(|c| c.to_ascii_lowercase())
+                        .collect();
+                    if norm_name.len() >= 2 {
+                        by_name.entry(norm_name).or_insert_with(|| img.clone());
+                    }
+                    by_id.insert(app.id.clone(), img);
                 }
             }
         }
+        self.icon_cache = Rc::new(by_id);
+        self.icon_by_norm_name = Rc::new(by_name);
     }
 
     fn filter_and_sort_startups(
@@ -1393,6 +1446,9 @@ impl BulkUninstallerApp {
                     self.sort_asc = true;
                     self.collapsed_groups.clear();
                 }
+                self.settings.sort_column = self.sort_col;
+                self.settings.sort_ascending = self.sort_asc;
+                let _ = self.settings.save();
                 self.recompute_filtered();
             }
             Message::ToggleGroupCollapsed(key) => {
@@ -1423,42 +1479,62 @@ impl BulkUninstallerApp {
             }
             Message::ToggleUseCheckboxes(v) => {
                 self.use_checkboxes = v;
+                self.settings.use_checkboxes = v;
+                let _ = self.settings.save();
                 self.list_revision = self.list_revision.wrapping_add(1);
             }
             Message::ToggleTestCertificates(v) => {
                 self.test_certificates = v;
+                self.settings.discovery.test_certificates = v;
+                let _ = self.settings.save();
                 self.list_revision = self.list_revision.wrapping_add(1);
             }
             Message::ToggleTestInvalid(v) => {
                 self.test_invalid = v;
+                self.settings.test_invalid = v;
+                let _ = self.settings.save();
                 self.list_revision = self.list_revision.wrapping_add(1);
             }
             Message::ToggleHighlightSpecial(v) => {
                 self.highlight_special = v;
+                self.settings.highlight_special = v;
+                let _ = self.settings.save();
                 self.list_revision = self.list_revision.wrapping_add(1);
             }
             Message::ToggleHideMicrosoft(v) => {
                 self.basic_filter.hide_microsoft = v;
+                self.settings.hide_microsoft = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
             }
             Message::ToggleDisplayOrphans(v) => {
                 self.basic_filter.display_orphans = v;
+                self.settings.display_orphans = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
             }
             Message::ToggleShowSystem(v) => {
                 self.basic_filter.show_system_components = v;
+                self.settings.show_system_components = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
             }
             Message::ToggleShowProtected(v) => {
                 self.basic_filter.show_protected = v;
+                self.settings.show_protected_apps = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
             }
             Message::ToggleShowTweaks(v) => {
                 self.basic_filter.show_tweaks = v;
+                self.settings.show_tweaks = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
             }
             Message::ToggleShowUpdates(v) => {
                 self.basic_filter.show_updates = v;
+                self.settings.discovery.scan_win_updates = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
                 if v {
                     self.trigger_scan(context);
@@ -1466,6 +1542,8 @@ impl BulkUninstallerApp {
             }
             Message::ToggleShowWinFeatures(v) => {
                 self.basic_filter.show_win_features = v;
+                self.settings.discovery.scan_win_features = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
                 if v {
                     self.trigger_scan(context);
@@ -1473,10 +1551,14 @@ impl BulkUninstallerApp {
             }
             Message::ToggleShowStoreApps(v) => {
                 self.basic_filter.show_store_apps = v;
+                self.settings.show_store_apps = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
             }
             Message::ToggleShowWinGet(v) => {
                 self.basic_filter.show_winget = v;
+                self.settings.discovery.scan_winget = v;
+                let _ = self.settings.save();
                 self.recompute_filtered();
                 if v {
                     self.trigger_scan(context);
@@ -2427,42 +2509,67 @@ impl BulkUninstallerApp {
             Message::WizardRefreshRunningProcesses => {
                 self.refresh_wizard_running_processes();
             }
-            Message::WizardTogglePreventShutdown(v) => self.wizard.settings.prevent_shutdown = v,
+            Message::WizardTogglePreventShutdown(v) => {
+                self.wizard.settings.prevent_shutdown = v;
+                self.persist_wizard_settings();
+            }
             Message::WizardToggleRestorePoint(v) => {
                 self.wizard.settings.restore_points_mode = if v {
                     RestorePointsMode::Always
                 } else {
                     RestorePointsMode::Never
                 };
+                self.persist_wizard_settings();
             }
             Message::WizardToggleIntelligentSort(v) => {
                 self.wizard.settings.intelligent_sorting = v;
+                self.persist_wizard_settings();
                 if v {
                     self.handle_message(Message::WizardSmartSortNow, context);
                 }
             }
             Message::WizardToggleDisableProtection(v) => {
                 self.wizard.settings.disable_protection = v;
+                self.persist_wizard_settings();
             }
-            Message::WizardToggleSimulate(v) => self.wizard.settings.simulate = v,
+            Message::WizardToggleSimulate(v) => {
+                self.wizard.settings.simulate = v;
+                self.persist_wizard_settings();
+            }
             Message::WizardToggleAutoKillStuck(v) => {
                 self.wizard.settings.auto_kill_stuck_quiet = v;
+                self.persist_wizard_settings();
             }
-            Message::WizardToggleRetryFailed(v) => self.wizard.settings.retry_failed_once = v,
+            Message::WizardToggleRetryFailed(v) => {
+                self.wizard.settings.retry_failed_once = v;
+                self.persist_wizard_settings();
+            }
             Message::WizardToggleGenerateQuiet(v) => {
                 self.wizard.settings.quiet_automatization = v;
+                self.persist_wizard_settings();
             }
             Message::WizardToggleGenStuckKill(v) => {
                 self.wizard.settings.quiet_automatization_kill_stuck = v;
+                self.persist_wizard_settings();
             }
-            Message::WizardToggleDaemon(v) => self.wizard.settings.use_quiet_daemon = v,
-            Message::WizardToggleConcurrent(v) => self.wizard.settings.concurrency_enabled = v,
+            Message::WizardToggleDaemon(v) => {
+                self.wizard.settings.use_quiet_daemon = v;
+                self.persist_wizard_settings();
+            }
+            Message::WizardToggleConcurrent(v) => {
+                self.wizard.settings.concurrency_enabled = v;
+                self.persist_wizard_settings();
+            }
             Message::WizardChangeMaxConcurrent(delta) => {
                 let next =
                     (self.wizard.settings.max_concurrent as i32 + delta).clamp(1, 10) as usize;
                 self.wizard.settings.max_concurrent = next;
+                self.persist_wizard_settings();
             }
-            Message::WizardToggleOneLoud(v) => self.wizard.settings.one_loud_limit = v,
+            Message::WizardToggleOneLoud(v) => {
+                self.wizard.settings.one_loud_limit = v;
+                self.persist_wizard_settings();
+            }
             Message::StartBulkUninstall => {
                 self.wizard_proc_timer = None;
                 let queue: Vec<BulkUninstallEntry> = self
@@ -2981,6 +3088,39 @@ impl BulkUninstallerApp {
                 }
             }
 
+            Message::Migration(MigrationMsg::TriggerScan) => {
+                self.migration
+                    .start_scan(&self.apps, &self.icon_cache, context);
+            }
+            Message::Migration(MigrationMsg::TriggerExport) => {
+                if self.migration.exporting {
+                    return;
+                }
+                if let Some(existing_dir) = self.migration.existing_export_dir() {
+                    self.dialog = ActiveDialog::ConfirmMigrationOverwrite {
+                        out_dir: existing_dir,
+                    };
+                } else {
+                    self.migration.start_export(context);
+                }
+            }
+            Message::Migration(MigrationMsg::OpenApp(idx)) => {
+                crate::migration_page::open_migration_app(&self.migration, &self.apps, idx);
+            }
+            Message::Migration(MigrationMsg::OpenLocation(idx)) => {
+                crate::migration_page::open_migration_location(&self.migration, &self.apps, idx);
+            }
+            Message::Migration(MigrationMsg::OpenRestoreLocation(idx)) => {
+                crate::migration_page::open_restore_location(&self.migration, &self.apps, idx);
+            }
+            Message::Migration(m) => {
+                self.migration.handle_message(m, context);
+            }
+            Message::ConfirmMigrationExportOverwrite => {
+                self.dialog = ActiveDialog::None;
+                self.migration.start_export(context);
+            }
+
             // Phase 5: Settings, Setup Wizard, Theme & i18n
             Message::SystemColorSchemeChanged(scheme) => {
                 self.system_is_dark = scheme == ColorScheme::Dark;
@@ -3182,13 +3322,50 @@ impl BulkUninstallerApp {
         self.test_invalid = self.settings.test_invalid;
         self.junk_move_to_trash = self.settings.junk_move_to_trash;
         self.advanced_mode = self.settings.advanced_mode;
+        self.sort_col = self.settings.sort_column;
+        self.sort_asc = self.settings.sort_ascending;
+        self.basic_filter.hide_microsoft = self.settings.hide_microsoft;
+        self.basic_filter.display_orphans = self.settings.display_orphans;
+        self.basic_filter.show_system_components = self.settings.show_system_components;
+        self.basic_filter.show_protected = self.settings.show_protected_apps;
+        self.basic_filter.show_tweaks = self.settings.show_tweaks;
+        self.basic_filter.show_updates = self.settings.discovery.scan_win_updates;
+        self.basic_filter.show_win_features = self.settings.discovery.scan_win_features;
+        self.basic_filter.show_store_apps = self.settings.show_store_apps;
+        self.basic_filter.show_winget = self.settings.discovery.scan_winget;
+    }
+
+    pub fn persist_wizard_settings(&mut self) {
+        let ws = &self.wizard.settings;
+        self.settings.prevent_shutdown = ws.prevent_shutdown;
+        self.settings.restore_points_mode = ws.restore_points_mode;
+        self.settings.intelligent_uninstaller_sorting = ws.intelligent_sorting;
+        self.settings.disable_protection = ws.disable_protection;
+        self.settings.simulate_uninstall = ws.simulate;
+        self.settings.quiet_auto_kill_stuck = ws.auto_kill_stuck_quiet;
+        self.settings.quiet_retry_failed_once = ws.retry_failed_once;
+        self.settings.discovery.quiet_automatization = ws.quiet_automatization;
+        self.settings.discovery.quiet_automatization_kill_stuck = ws.quiet_automatization_kill_stuck;
+        self.settings.use_quiet_daemon = ws.use_quiet_daemon;
+        self.settings.uninstall_concurrency = ws.concurrency_enabled;
+        self.settings.max_concurrent_uninstalls = ws.max_concurrent.clamp(1, 10);
+        self.settings.one_loud_limit = ws.one_loud_limit;
+        let _ = self.settings.save();
     }
 
     pub fn apply_uninst_settings_from_progress(&mut self, uninst: UninstallationSettings) {
         self.settings.uninstall_concurrency = uninst.concurrency_enabled;
-        self.settings.max_concurrent_uninstalls = uninst.max_concurrent;
+        self.settings.max_concurrent_uninstalls = uninst.max_concurrent.clamp(1, 10);
         self.settings.one_loud_limit = uninst.one_loud_limit;
         self.settings.quiet_auto_kill_stuck = uninst.auto_kill_stuck_quiet;
+        self.settings.quiet_retry_failed_once = uninst.retry_failed_once;
+        self.settings.discovery.quiet_automatization = uninst.quiet_automatization;
+        self.settings.discovery.quiet_automatization_kill_stuck =
+            uninst.quiet_automatization_kill_stuck;
+        self.settings.use_quiet_daemon = uninst.use_quiet_daemon;
+        self.settings.prevent_shutdown = uninst.prevent_shutdown;
+        self.settings.simulate_uninstall = uninst.simulate;
+        self.settings.disable_protection = uninst.disable_protection;
         let _ = self.settings.save();
     }
 
@@ -3197,7 +3374,7 @@ impl BulkUninstallerApp {
             self.status_note = tr_key(self.lang(), "wiz.no_sel_msg").to_string();
             return;
         }
-        let disable_prot = false;
+        let disable_prot = self.settings.disable_protection;
         let protected: Vec<String> = if disable_prot {
             Vec::new()
         } else {
@@ -3234,6 +3411,8 @@ impl BulkUninstallerApp {
         let mut settings = UninstallationSettings::default();
         settings.prefer_quiet = quiet || self.settings.prefer_quiet;
         settings.simulate = self.settings.simulate_uninstall;
+        settings.disable_protection = self.settings.disable_protection;
+        settings.use_quiet_daemon = self.settings.use_quiet_daemon;
         settings.concurrency_enabled = self.settings.uninstall_concurrency;
         settings.max_concurrent = self.settings.max_concurrent_uninstalls.clamp(1, 10);
         settings.one_loud_limit = self.settings.one_loud_limit;
@@ -3404,13 +3583,35 @@ impl BulkUninstallerApp {
             "export_xml" => self.handle_message(Message::ExportSelectedXml, context),
             "export_bat" => self.handle_message(Message::ExportSelectedBatch, context),
             "export_ps1" => self.handle_message(Message::ExportStorePs1, context),
-            "toggle_legend" => self.show_legend = !self.show_legend,
-            "toggle_toolbar" => self.show_toolbar = !self.show_toolbar,
-            "toggle_treemap" => self.show_treemap = !self.show_treemap,
-            "toggle_sidebar" => self.show_sidebar = !self.show_sidebar,
-            "toggle_statusbar" => self.show_statusbar = !self.show_statusbar,
+            "toggle_legend" => {
+                self.show_legend = !self.show_legend;
+                self.settings.show_legend = self.show_legend;
+                let _ = self.settings.save();
+            }
+            "toggle_toolbar" => {
+                self.show_toolbar = !self.show_toolbar;
+                self.settings.show_toolbar = self.show_toolbar;
+                let _ = self.settings.save();
+            }
+            "toggle_treemap" => {
+                self.show_treemap = !self.show_treemap;
+                self.settings.show_treemap = self.show_treemap;
+                let _ = self.settings.save();
+            }
+            "toggle_sidebar" => {
+                self.show_sidebar = !self.show_sidebar;
+                self.settings.show_sidebar = self.show_sidebar;
+                let _ = self.settings.save();
+            }
+            "toggle_statusbar" => {
+                self.show_statusbar = !self.show_statusbar;
+                self.settings.show_statusbar = self.show_statusbar;
+                let _ = self.settings.save();
+            }
             "toggle_colorblind" => {
                 self.colorblind = !self.colorblind;
+                self.settings.colorblind = self.colorblind;
+                let _ = self.settings.save();
                 self.list_revision = self.list_revision.wrapping_add(1);
             }
             "preset_default" => self.handle_message(Message::ApplyPreset(FilterPreset::Default), context),

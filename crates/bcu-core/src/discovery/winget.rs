@@ -33,7 +33,15 @@ struct WingetPackage {
     version: Option<String>,
 }
 
-fn format_winget_display_name(pkg_id: &str) -> (String, String) {
+#[derive(Debug, Clone)]
+pub struct WingetInstalledPkg {
+    pub package_id: String,
+    pub version: String,
+    pub publisher: String,
+    pub display_name: String,
+}
+
+pub fn format_winget_display_name(pkg_id: &str) -> (String, String) {
     let parts: Vec<&str> = pkg_id.split('.').filter(|s| !s.is_empty()).collect();
     if parts.len() <= 1 {
         return (String::new(), pkg_id.to_string());
@@ -46,7 +54,8 @@ fn format_winget_display_name(pkg_id: &str) -> (String, String) {
     (publisher, display)
 }
 
-pub fn discover_winget_apps() -> Vec<AppEntry> {
+/// Runs `winget export` into a temporary JSON file and returns all WinGet-known packages.
+pub fn export_winget_packages() -> Vec<WingetInstalledPkg> {
     let temp_json = std::env::temp_dir().join(format!(
         "bcu_rs_winget_{}.json",
         std::process::id()
@@ -88,18 +97,34 @@ pub fn discover_winget_apps() -> Vec<AppEntry> {
             if pkg_id.is_empty() {
                 continue;
             }
-            let (publisher, display) = format_winget_display_name(&pkg_id);
+            let (publisher, display_name) = format_winget_display_name(&pkg_id);
+            out.push(WingetInstalledPkg {
+                package_id: pkg_id,
+                version: pkg.version.unwrap_or_default(),
+                publisher,
+                display_name,
+            });
+        }
+    }
+    out
+}
+
+pub fn discover_winget_apps() -> Vec<AppEntry> {
+    export_winget_packages()
+        .into_iter()
+        .map(|pkg| {
+            let pkg_id = pkg.package_id;
             let loud_cmd = format!(
                 "winget.exe uninstall --id \"{pkg_id}\" --exact --accept-source-agreements"
             );
             let quiet_cmd = format!("{loud_cmd} --silent");
 
-            out.push(AppEntry {
+            AppEntry {
                 id: format!("WinGet::{pkg_id}"),
-                raw_display_name: Some(display.clone()),
-                display_name: display,
-                publisher,
-                display_version: pkg.version.unwrap_or_default(),
+                raw_display_name: Some(pkg.display_name.clone()),
+                display_name: pkg.display_name,
+                publisher: pkg.publisher,
+                display_version: pkg.version,
                 install_date: None,
                 estimated_size_kb: 0,
                 install_location: None,
@@ -135,8 +160,7 @@ pub fn discover_winget_apps() -> Vec<AppEntry> {
                 sorted_executables: Vec::new(),
                 additional_junk_paths: Vec::new(),
                 icon_bytes: None,
-            });
-        }
-    }
-    out
+            }
+        })
+        .collect()
 }

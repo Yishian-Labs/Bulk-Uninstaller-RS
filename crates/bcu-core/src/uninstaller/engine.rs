@@ -8,6 +8,7 @@ use crate::uninstaller::restore::{RestorePointGuard, ShutdownPreventer};
 use crate::uninstaller::simple_delete::{is_safe_delete_root, simple_delete_directory};
 use crate::win32::from_wide_nul;
 use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -975,10 +976,66 @@ pub fn map_exit_code(kind: UninstallerType, code: i32) -> ExitMapping {
         1641 | 3010 => ExitMapping::CompletedRebootRequired,
         1602 if kind == UninstallerType::Msiexec => ExitMapping::Skipped,
         1 | 2 if kind == UninstallerType::Nsis => ExitMapping::Skipped,
+        2 if kind == UninstallerType::InnoSetup => ExitMapping::Skipped,
         1627 if kind == UninstallerType::Nsis => ExitMapping::Completed,
         1 if kind == UninstallerType::SimpleDelete => ExitMapping::Skipped,
         -1073741510 => ExitMapping::Skipped, // 0xC000013A STATUS_CONTROL_C_EXIT
         other => ExitMapping::Failed(other),
+    }
+}
+
+/// Splits a raw Windows command line into `(program, raw_tail_args)` when it invokes a direct
+/// executable (preserving exact quotes/switches without `cmd.exe /C` escaping bugs).
+fn split_direct_exe_cmdline(raw: &str) -> Option<(PathBuf, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("&&")
+        || trimmed.contains("||")
+        || trimmed.contains('|')
+        || trimmed.contains('>')
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        if let Some(end) = rest.find('"') {
+            let exe = PathBuf::from(rest[..end].trim());
+            let tail = rest[end + 1..].trim().to_string();
+            if exe.is_file()
+                && !exe
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
+            {
+                return Some((exe, tail));
+            }
+        }
+        return None;
+    }
+    let lc = trimmed.to_ascii_lowercase();
+    if let Some(pos) = lc.find(".exe") {
+        let end = pos + 4;
+        if end == lc.len() || lc.as_bytes()[end].is_ascii_whitespace() {
+            let exe = PathBuf::from(trimmed[..end].trim());
+            let tail = trimmed[end..].trim().to_string();
+            if exe.is_file() {
+                return Some((exe, tail));
+            }
+        }
+    }
+    None
+}
+
+fn build_raw_shell_or_direct_command(raw: &str) -> Command {
+    if let Some((exe, tail)) = split_direct_exe_cmdline(raw) {
+        let mut c = Command::new(exe);
+        if !tail.is_empty() {
+            c.raw_arg(tail);
+        }
+        c
+    } else {
+        // Use `/S /C "..."` with `raw_arg` so Rust does NOT backslash-escape inner quotes (`\"`).
+        let mut c = Command::new("cmd.exe");
+        c.raw_arg(format!("/S /C \"{raw}\""));
+        c
     }
 }
 
@@ -1071,8 +1128,7 @@ fn run_shell_hooks(commands: &[String], simulate: bool) {
         if cmd.is_empty() || simulate {
             continue;
         }
-        let _ = Command::new("cmd.exe")
-            .args(["/C", cmd])
+        let _ = build_raw_shell_or_direct_command(cmd)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -1113,10 +1169,23 @@ fn run_store_app_uninstall(package_full_name: &str, simulate: bool) -> Result<()
         "Remove-AppxPackage -Package '{}'",
         package_full_name.replace('\'', "''")
     );
-    let out = Command::new("powershell.exe")
-        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
-        .output()
-        .map_err(|e| format!("PowerShell Remove-AppxPackage failed: {e}"))?;
+    let out = {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
+                .creation_flags(0x0800_0000)
+                .output()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("powershell.exe")
+                .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
+                .output()
+        }
+    }
+    .map_err(|e| format!("PowerShell Remove-AppxPackage failed: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -1286,9 +1355,7 @@ fn execute_single_entry(
 
             let mut cmd = if use_cmd_shell {
                 let raw = raw_cmdline.unwrap_or_else(|| format!("{program} {}", args.join(" ")));
-                let mut c = Command::new("cmd.exe");
-                c.args(["/C", &raw]);
-                c
+                build_raw_shell_or_direct_command(&raw)
             } else {
                 let mut c = Command::new(&program);
                 c.args(&args);
@@ -1996,5 +2063,22 @@ mod tests {
         settings.intelligent_sorting = false;
         let out = run_bulk_uninstall_task_managed(entries, settings, control, false);
         assert!(out.iter().all(|e| e.status == UninstallStatus::Completed));
+    }
+
+    #[test]
+    fn test_direct_exe_split_and_inno_exit_code() {
+        let cmd_exe = std::env::var("ComSpec").unwrap_or_else(|_| r"C:\Windows\System32\cmd.exe".to_string());
+        let quoted = format!("\"{cmd_exe}\" /SILENT /NORESTART");
+        let (exe, tail) = split_direct_exe_cmdline(&quoted).expect("splits quoted exe");
+        assert_eq!(exe, PathBuf::from(&cmd_exe));
+        assert_eq!(tail, "/SILENT /NORESTART");
+
+        let unquoted = format!("{cmd_exe} /VERYSILENT");
+        let (exe2, tail2) = split_direct_exe_cmdline(&unquoted).expect("splits unquoted exe");
+        assert_eq!(exe2, PathBuf::from(&cmd_exe));
+        assert_eq!(tail2, "/VERYSILENT");
+
+        assert!(split_direct_exe_cmdline("echo hi && echo bye").is_none());
+        assert_eq!(map_exit_code(UninstallerType::InnoSetup, 2), ExitMapping::Skipped);
     }
 }

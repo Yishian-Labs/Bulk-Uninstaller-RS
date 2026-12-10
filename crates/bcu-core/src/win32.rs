@@ -11,7 +11,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use windows_sys::core::GUID;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
@@ -21,9 +21,11 @@ use windows_sys::Win32::Security::Cryptography::{
     CertCloseStore, CertEnumCertificatesInStore, CertFindCertificateInStore,
     CertFreeCertificateContext, CertGetNameStringW, CryptMsgClose, CryptMsgGetParam,
     CryptQueryObject, CERT_CONTEXT, CERT_FIND_SUBJECT_CERT, CERT_INFO, CERT_NAME_ISSUER_FLAG,
-    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
-    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_FILE, CMSG_SIGNER_INFO,
-    CMSG_SIGNER_INFO_PARAM, HCERTSTORE, PKCS_7_ASN_ENCODING, X509_ASN_ENCODING,
+    CERT_NAME_SIMPLE_DISPLAY_TYPE, CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
+    CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED, CERT_QUERY_FORMAT_FLAG_ALL,
+    CERT_QUERY_FORMAT_FLAG_BINARY, CERT_QUERY_OBJECT_BLOB, CERT_QUERY_OBJECT_FILE,
+    CMSG_SIGNER_INFO, CMSG_SIGNER_INFO_PARAM, CRYPT_INTEGER_BLOB, HCERTSTORE, PKCS_7_ASN_ENCODING,
+    X509_ASN_ENCODING,
 };
 use windows_sys::Win32::Security::WinTrust::{
     WinVerifyTrust, WINTRUST_DATA, WINTRUST_DATA_0, WINTRUST_FILE_INFO, WTD_CHOICE_FILE,
@@ -53,7 +55,9 @@ use windows_sys::Win32::UI::Shell::{
     CSIDL_PROGRAMS, CSIDL_PROGRAM_FILES, CSIDL_PROGRAM_FILESX86, CSIDL_STARTMENU, SHFILEINFOW,
     SHGFI_ICON, SHGFI_LARGEICON,
 };
-use windows_sys::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    DestroyIcon, GetForegroundWindow, GetIconInfo, GetWindowThreadProcessId, HICON, ICONINFO,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegHive {
@@ -864,11 +868,50 @@ pub fn get_file_version_info(path: &Path) -> Option<ExeVersionInfo> {
     })
 }
 
-/// Verifies Authenticode signature via `WinVerifyTrust` (and `MsiGetFileSignatureInformationW` for `.msi` packages)
-/// and extracts Subject/Issuer.
+/// Expands `%VAR%` Windows environment variables inside a registry path or command string.
+pub fn expand_env_vars(raw: &str) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        if let Some(end) = after_start.find('%') {
+            let var_name = &after_start[..end];
+            if var_name.is_empty() {
+                out.push('%');
+            } else if let Some(val) = std::env::var_os(var_name) {
+                out.push_str(&val.to_string_lossy());
+            } else {
+                out.push('%');
+                out.push_str(var_name);
+                out.push('%');
+            }
+            rest = &after_start[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Verifies Authenticode signature via `WinVerifyTrust` (`.exe`/`.dll`/`.msi`)
+/// or PKCS#7 inspection (`AppxSignature.p7x`) and extracts Subject/Issuer.
 pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
     if !path.is_file() {
         return None;
+    }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("p7x"))
+    {
+        return verify_p7x_signature(path);
     }
     let path_w = to_wide(&path.to_string_lossy());
     if path
@@ -906,6 +949,71 @@ pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
         return None;
     }
 
+    let (subject, issuer) = unsafe { extract_signer_names_from_store_msg(store, msg) };
+    let verified = run_win_verify_trust(&path_w);
+    Some(CertificateInfo {
+        subject,
+        issuer,
+        verified,
+    })
+}
+
+fn verify_p7x_signature(path: &Path) -> Option<CertificateInfo> {
+    let bytes = std::fs::read(path).ok()?;
+    // StoreApp AppxSignature.p7x starts with 4-byte "PKCX" magic before ASN.1 DER PKCS#7 SignedData.
+    let pkcs7 = if bytes.len() > 4 && &bytes[..4] == b"PKCX" {
+        &bytes[4..]
+    } else if bytes.first() == Some(&0x30) {
+        &bytes[..]
+    } else {
+        return None;
+    };
+
+    let blob = CRYPT_INTEGER_BLOB {
+        cbData: pkcs7.len() as u32,
+        pbData: pkcs7.as_ptr().cast_mut(),
+    };
+    let mut store: HCERTSTORE = std::ptr::null_mut();
+    let mut msg: *mut core::ffi::c_void = std::ptr::null_mut();
+    let mut encoding = 0u32;
+    let mut content_type = 0u32;
+    let mut format_type = 0u32;
+    let has_sig = unsafe {
+        CryptQueryObject(
+            CERT_QUERY_OBJECT_BLOB,
+            (&raw const blob).cast(),
+            CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED,
+            CERT_QUERY_FORMAT_FLAG_ALL,
+            0,
+            &mut encoding,
+            &mut content_type,
+            &mut format_type,
+            &mut store,
+            &mut msg,
+            std::ptr::null_mut(),
+        )
+    };
+    if has_sig == 0 {
+        return None;
+    }
+
+    let (subject, issuer) = unsafe { extract_signer_names_from_store_msg(store, msg) };
+    if subject.is_empty() && issuer.is_empty() {
+        return None;
+    }
+    let path_w = to_wide(&path.to_string_lossy());
+    let verified = run_win_verify_trust(&path_w);
+    Some(CertificateInfo {
+        subject,
+        issuer,
+        verified,
+    })
+}
+
+unsafe fn extract_signer_names_from_store_msg(
+    store: HCERTSTORE,
+    msg: *mut core::ffi::c_void,
+) -> (String, String) {
     let mut subject = String::new();
     let mut issuer = String::new();
     if !store.is_null() {
@@ -969,13 +1077,7 @@ pub fn verify_authenticode(path: &Path) -> Option<CertificateInfo> {
             CryptMsgClose(msg);
         }
     }
-
-    let verified = run_win_verify_trust(&path_w);
-    Some(CertificateInfo {
-        subject,
-        issuer,
-        verified,
-    })
+    (subject, issuer)
 }
 
 fn verify_msi_authenticode(path_w: &[u16]) -> Option<CertificateInfo> {
@@ -1090,6 +1192,19 @@ pub fn extract_icon_bmp(path: &Path, icon_index: i32) -> Option<Vec<u8>> {
             1,
         )
     };
+    if (count == 0 || hicon.is_null()) && icon_index != 0 {
+        // Negative/missing resource IDs (e.g. `OneDriveSetup.exe,-101`) often yield count>0 + NULL hicon;
+        // retry primary icon index 0 before falling back to SHGetFileInfoW.
+        let _ = unsafe {
+            ExtractIconExW(
+                path_w.as_ptr(),
+                0,
+                &mut hicon,
+                std::ptr::null_mut(),
+                1,
+            )
+        };
+    }
     if count == 0 || hicon.is_null() {
         let mut shfi: SHFILEINFOW = unsafe { std::mem::zeroed() };
         let res = unsafe {
@@ -1643,6 +1758,20 @@ pub fn copy_text_to_clipboard(text: &str) -> bool {
     }
 }
 
+fn current_process_owner_hwnd() -> HWND {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if !hwnd.is_null() {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &raw mut pid);
+            if pid == std::process::id() {
+                return hwnd;
+            }
+        }
+        std::ptr::null_mut()
+    }
+}
+
 /// Opens a native Win32 Open File dialog (`filter` pairs separated by `\0`, terminated by `\0\0`).
 pub fn pick_open_file(title: &str, filter_pairs: &[(&str, &str)]) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
@@ -1661,6 +1790,7 @@ pub fn pick_open_file(title: &str, filter_pairs: &[(&str, &str)]) -> Option<Path
     let mut file_buf = vec![0u16; 4096];
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = current_process_owner_hwnd();
     ofn.lpstrFilter = filter_w.as_ptr();
     ofn.lpstrFile = file_buf.as_mut_ptr();
     ofn.nMaxFile = file_buf.len() as u32;
@@ -1704,6 +1834,7 @@ pub fn pick_save_file(
 
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = current_process_owner_hwnd();
     ofn.lpstrFilter = filter_w.as_ptr();
     ofn.lpstrFile = file_buf.as_mut_ptr();
     ofn.nMaxFile = file_buf.len() as u32;
@@ -1720,7 +1851,7 @@ pub fn pick_save_file(
     }
 }
 
-/// Opens a native Win32 folder picker dialog.
+/// Opens a native Win32 folder picker dialog modally owned by the active app window.
 pub fn pick_folder(title: &str) -> Option<PathBuf> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{
@@ -1729,6 +1860,7 @@ pub fn pick_folder(title: &str) -> Option<PathBuf> {
     };
     let title_w = to_wide(title);
     let mut bi: BROWSEINFOW = unsafe { std::mem::zeroed() };
+    bi.hwndOwner = current_process_owner_hwnd();
     bi.lpszTitle = title_w.as_ptr();
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     let pidl = unsafe { SHBrowseForFolderW(&raw mut bi) };

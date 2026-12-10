@@ -6,7 +6,7 @@ use crate::state::{BulkUninstallerApp, Message, TableRowEntry, TreemapCache};
 use crate::wheel_hook::TABLE_HOVERED;
 use bcu_core::{
     compute_squarified_layout, format_kb, tr_key, AppEntry, RowCategoryColor, SortColumn,
-    TreemapInput, TreemapRect,
+    TreemapInput, TreemapRect, UninstallerType,
 };
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -101,7 +101,7 @@ pub fn build_table_and_treemap(
     let apps_snapshot = Rc::clone(&app.filtered_apps_snapshot);
     let table_rows = Rc::clone(&app.table_rows_snapshot);
     let selected_ids = Rc::new(app.selected_ids.clone());
-    let icon_cache = Rc::new(app.icon_cache.clone());
+    let icon_cache = Rc::clone(&app.icon_cache);
     let use_checkboxes = app.use_checkboxes;
     let advanced_mode = app.advanced_mode;
     let colorblind = app.colorblind;
@@ -256,7 +256,7 @@ pub fn build_table_and_treemap(
                     c_idx += 1;
                 }
 
-                // Program icon (`EncodedImage` BMP or Fluent glyph fallback)
+                // Program icon (`EncodedImage` BMP, StoreApp installer-bag fallback, or Fluent glyph)
                 let icon_view: View = if let Some(encoded) = icon_cache.get(&item.id) {
                     Image::new()
                         .grid_column(c_idx)
@@ -264,6 +264,16 @@ pub fn build_table_and_treemap(
                         .height(18.0)
                         .stretch(Stretch::Uniform)
                         .source_data(encoded.clone())
+                        .into()
+                } else if item.uninstaller_kind == UninstallerType::StoreApp {
+                    Image::new()
+                        .grid_column(c_idx)
+                        .width(18.0)
+                        .height(18.0)
+                        .stretch(Stretch::Uniform)
+                        .source_data(EncodedImage::from_static(include_bytes!(
+                            "../assets/default_store_icon.png"
+                        )))
                         .into()
                 } else {
                     FontIcon::new()
@@ -526,7 +536,7 @@ fn build_treemap_card(
 
     let blocks: Vec<View> = rects
         .into_iter()
-        .filter(|r| r.width >= 3.0 && r.height >= 3.0)
+        .filter(|r| r.width >= 5.0 && r.height >= 5.0)
         .map(|r| {
             let is_sel = app.selected_ids.contains(&r.item.id);
             let fill = by_id

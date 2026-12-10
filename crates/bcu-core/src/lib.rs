@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod junk;
 pub mod lists;
 pub mod metadata;
+pub mod migration;
 pub mod model;
 pub mod startup;
 pub mod treemap;

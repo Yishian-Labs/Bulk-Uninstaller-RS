@@ -1,6 +1,7 @@
 //! Phase 5 configuration persistence, portable mode detection, theme preference,
 //! and original BCUninstaller 23-language selector.
 
+use crate::lists::SortColumn;
 use crate::model::{ConfidenceLevel, DiscoveryConfig};
 use crate::uninstaller::RestorePointsMode;
 use serde::{Deserialize, Serialize};
@@ -228,14 +229,25 @@ pub struct AppSettings {
     pub uninstall_concurrency: bool,
     pub max_concurrent_uninstalls: usize,
     pub one_loud_limit: bool,
+    pub disable_protection: bool,
     pub disable_manual_collision_protection: bool,
     pub intelligent_uninstaller_sorting: bool,
     pub quiet_retry_failed_once: bool,
     pub quiet_auto_kill_stuck: bool,
+    pub use_quiet_daemon: bool,
     pub prevent_shutdown: bool,
     pub simulate_uninstall: bool,
     pub restore_points_mode: RestorePointsMode,
     pub sleep_when_finished: bool,
+
+    // UI list/filter persistence
+    pub hide_microsoft: bool,
+    pub display_orphans: bool,
+    pub show_system_components: bool,
+    pub show_protected_apps: bool,
+    pub show_store_apps: bool,
+    pub sort_column: SortColumn,
+    pub sort_ascending: bool,
 
     // 5. External Pre/Post Commands
     pub external_enable: bool,
@@ -294,14 +306,23 @@ impl Default for AppSettings {
             uninstall_concurrency: true,
             max_concurrent_uninstalls: 2,
             one_loud_limit: true,
+            disable_protection: false,
             disable_manual_collision_protection: false,
             intelligent_uninstaller_sorting: true,
             quiet_retry_failed_once: true,
             quiet_auto_kill_stuck: true,
+            use_quiet_daemon: false,
             prevent_shutdown: true,
             simulate_uninstall: false,
             restore_points_mode: RestorePointsMode::Ask,
             sleep_when_finished: false,
+            hide_microsoft: false,
+            display_orphans: true,
+            show_system_components: false,
+            show_protected_apps: false,
+            show_store_apps: true,
+            sort_column: SortColumn::Name,
+            sort_ascending: true,
             external_enable: false,
             external_pre_commands: String::new(),
             external_post_commands: "../BleachBit/bleachbit_console.exe --clean system.tmp system.logs system.memory_dump system.muicache system.prefetch system.recycle_bin".to_string(),
@@ -443,6 +464,10 @@ mod tests {
         cfg.colorblind = true;
         cfg.max_concurrent_uninstalls = 4;
         cfg.first_start_completed = true;
+        cfg.disable_protection = true;
+        cfg.use_quiet_daemon = true;
+        cfg.sort_column = SortColumn::Size;
+        cfg.sort_ascending = false;
         cfg.save_to(&tmp).expect("save settings");
 
         let (loaded, existed) = AppSettings::load_from(&tmp);
@@ -452,6 +477,10 @@ mod tests {
         assert!(loaded.colorblind);
         assert_eq!(loaded.max_concurrent_uninstalls, 4);
         assert!(loaded.first_start_completed);
+        assert!(loaded.disable_protection);
+        assert!(loaded.use_quiet_daemon);
+        assert_eq!(loaded.sort_column, SortColumn::Size);
+        assert!(!loaded.sort_ascending);
 
         let _ = std::fs::remove_file(&tmp);
     }
